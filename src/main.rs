@@ -5,6 +5,7 @@ mod detail;
 mod graph;
 mod interactive;
 mod settings;
+mod theme;
 mod ui;
 
 use std::{

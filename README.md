@@ -8,6 +8,7 @@ Requires Rust, Bash, and curl on macOS or Linux. Supply your Intervals.icu API k
 - `h` `j` `k` `l` move through what the focused panel lays out, wrapping at the edges: weeks down the overview, days in the Days panel (rows or the card grid), weeks across the bar charts, and days across the fitness and form charts (`H` / `L` for weeks). A new week opens on its Monday, or on today in the current week; the charts light that week and dim the rest.
 - `Ctrl-O`: switch the Days panel between rows and cards.
 - `Ctrl-G`: draw line charts as braille dots, solid blocks or box-drawing lines.
+- `Ctrl-T`: cycle colour themes: classic (your terminal's palette), midnight, ember, forest, neon, and the pastels sorbet, lavender and mint.
 - `Ctrl-D` / `Ctrl-U`: scroll half a page.
 - `Enter`: on the overview, jump to the week's days; on the Days panel, open the selected day; on a chart, zoom it. In a zoom, `h` / `l` inspects and pans.
 - `q`: go back, or quit from the dashboard.
@@ -20,4 +21,4 @@ In a day:
 - `Tab`: switch between sessions on days with more than one.
 - `Esc`: clear the range, or go back when there is none.
 
-Easy is Z1–Z2; hard is Z3 and above. The easy/hard target is 75%/25% of zoned minutes. Form is fitness minus fatigue; `~` marks projections. Zone profiles and graph colours follow your Intervals.icu pace and heart-rate zones, from teal (Z1) through green, yellow, orange and red. Each lap or step keeps at least one column in a profile, so short recoveries still separate the reps. Laps are the intervals Intervals.icu detects, which follow the reps of a structured workout. The display process keeps the API key so it can fetch a run's streams when you open its day. The Days layout and graph style are saved to `~/.config/intervals-weeks/settings.json` (or under `$XDG_CONFIG_HOME`).
+Easy is Z1–Z2; hard is Z3 and above. The easy/hard target is 75%/25% of zoned minutes. Form is fitness minus fatigue; `~` marks projections. Zone profiles and graph colours follow your Intervals.icu pace and heart-rate zones, from teal (Z1) through green, yellow, orange and red. Each lap or step keeps at least one column in a profile, so short recoveries still separate the reps. Laps are the intervals Intervals.icu detects, which follow the reps of a structured workout. The display process keeps the API key so it can fetch a run's streams when you open its day. The Days layout, graph style and theme are saved to `~/.config/intervals-weeks/settings.json` (or under `$XDG_CONFIG_HOME`).
