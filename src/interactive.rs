@@ -16,13 +16,20 @@ use crate::{
     ui::{self, ACTUAL, DAYS, PANEL_NAMES},
 };
 
+/// What the next dashboard draw scrolls into view.
+#[derive(Clone, Copy, PartialEq)]
+enum Reveal {
+    Panel,
+    Week,
+}
+
 #[derive(Default)]
 struct View {
     focus: usize,
     day: usize,
     dashboard_top: u16,
     height: u16,
-    reveal: bool,
+    reveal: Option<Reveal>,
     cards: bool,
     zoom: Option<Zoom>,
     detail: Option<Detail>,
@@ -69,7 +76,7 @@ impl View {
                 }
                 KeyCode::Char('o') if self.detail.is_none() && self.zoom.is_none() => {
                     self.cards = !self.cards;
-                    self.reveal = true;
+                    self.reveal = Some(Reveal::Panel);
                 }
                 _ => {}
             }
@@ -93,11 +100,11 @@ impl View {
                 } else {
                     self.day.saturating_sub(1)
                 };
-                self.reveal = true;
+                self.reveal = Some(Reveal::Panel);
             }
             KeyCode::Char('j' | 'k') => {
                 self.step(code == KeyCode::Char('j'), true, report);
-                self.reveal = self.focus == 0;
+                self.reveal = (self.focus == 0).then_some(Reveal::Week);
             }
             KeyCode::Char('h' | 'l') if self.zoom.is_some() => {
                 self.step(code == KeyCode::Char('l'), self.focus < 4, report)
@@ -112,7 +119,7 @@ impl View {
                 if let Some(zoom) = &mut self.zoom {
                     zoom.top = 0;
                 }
-                self.reveal = true;
+                self.reveal = Some(Reveal::Panel);
             }
             KeyCode::Enter if self.focus == DAYS && self.zoom.is_none() => {
                 self.detail = Some(Detail {
@@ -134,7 +141,7 @@ impl View {
                 if self.zoom.take().is_none() {
                     return false;
                 }
-                self.reveal = true;
+                self.reveal = Some(Reveal::Panel);
             }
             _ => {}
         }
@@ -203,7 +210,7 @@ impl View {
         }
         if close {
             self.detail = None;
-            self.reveal = true;
+            self.reveal = Some(Reveal::Panel);
         }
     }
 
@@ -216,7 +223,10 @@ impl View {
             }
         };
         if weekly {
-            self.select_week(step(self.day / 7, report.weeks.len()), report);
+            let week = step(self.day / 7, report.weeks.len());
+            if week != self.day / 7 {
+                self.select_week(week, report);
+            }
         } else {
             self.day = step(self.day, report.days.len());
         }
@@ -229,13 +239,12 @@ impl View {
         }
     }
 
+    /// Lands on today in the current week, Monday in any other.
     fn select_week(&mut self, week: usize, report: &Report) {
-        let start = week * 7;
-        self.day = start
-            + report.days[start..start + 7]
-                .iter()
-                .rposition(Option::is_some)
-                .unwrap_or(6);
+        self.day = report
+            .today_index
+            .filter(|today| today / 7 == week)
+            .unwrap_or(week * 7);
     }
 
     /// Activities whose streams should be on hand: the open day, or the day picked in the Days panel.
@@ -339,17 +348,23 @@ impl View {
                     source[(x, y)].set_fg(ACTUAL);
                 }
             }
-            if self.reveal && self.focus == 0 {
-                let row = panel.y + ui::week_row(panel.width, self.day / 7);
-                if row < self.dashboard_top {
-                    self.dashboard_top = row;
-                } else if row >= self.dashboard_top + height {
-                    self.dashboard_top = row + 1 - height;
+            // Panels in the first row take the page to its top; others scroll just into view.
+            let top = &mut self.dashboard_top;
+            match self.reveal {
+                Some(Reveal::Week) => {
+                    let row = panel.y + ui::week_row(panel.width, self.day / 7);
+                    if row < *top {
+                        *top = if row < height { 0 } else { row };
+                    } else if row >= *top + height {
+                        *top = row + 1 - height;
+                    }
                 }
-            } else if self.reveal && (panel.height >= height || panel.y < self.dashboard_top) {
-                self.dashboard_top = if panel.y == 1 { 0 } else { panel.y };
-            } else if self.reveal && panel.bottom() > self.dashboard_top + height {
-                self.dashboard_top = panel.bottom() - height;
+                Some(Reveal::Panel) if panel.y <= 1 => *top = 0,
+                Some(Reveal::Panel) if panel.height >= height || panel.y < *top => *top = panel.y,
+                Some(Reveal::Panel) if panel.bottom() > *top + height => {
+                    *top = panel.bottom() - height
+                }
+                _ => {}
             }
             self.dashboard_top = self
                 .dashboard_top
@@ -366,7 +381,7 @@ impl View {
                 help,
             )
         };
-        self.reveal = false;
+        self.reveal = None;
         for y in 0..height.min(source.area.height - top) {
             for x in 0..width {
                 frame.buffer_mut()[(x, y)] = source[(x, y + top)].clone();
@@ -463,8 +478,17 @@ mod tests {
         let report = report();
         let mut view = View::new(&report);
         view.press(char_key('j'), &report);
-        assert_eq!((view.day / 7, view.focus), (5, 0));
+        assert_eq!(
+            (view.day, view.focus),
+            (35, 0),
+            "other weeks land on Monday"
+        );
         view.press(char_key('k'), &report);
+        assert_eq!(
+            view.day,
+            report.today_index.unwrap(),
+            "this week lands on today"
+        );
         view.press(char_key('l'), &report);
         view.press(key(KeyCode::Tab), &report);
         assert_eq!((view.day / 7, view.focus), (4, 2));
@@ -516,6 +540,32 @@ mod tests {
         view.press(up, &report);
         draw(&mut view);
         assert_eq!(view.dashboard_top, 0);
+    }
+
+    #[test]
+    fn focusing_a_top_panel_returns_the_page_to_its_top() {
+        // 140 columns is the wide layout: the overview and Distance share the first row.
+        let report = report();
+        let mut terminal = Terminal::new(TestBackend::new(140, 25)).unwrap();
+        let streams = HashMap::new();
+        let mut draw = |view: &mut View| {
+            terminal
+                .draw(|f| view.draw(f, &report, &streams, false))
+                .unwrap();
+        };
+        let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        for (to, focus) in [(char_key('h'), 0), (char_key('l'), 2)] {
+            let mut view = View::new(&report);
+            view.press(char_key('l'), &report);
+            for _ in 0..3 {
+                view.press(down, &report);
+            }
+            draw(&mut view);
+            assert!(view.dashboard_top > 1);
+            view.press(to, &report);
+            draw(&mut view);
+            assert_eq!((view.focus, view.dashboard_top), (focus, 0));
+        }
     }
 
     fn screen(terminal: &Terminal<TestBackend>) -> String {

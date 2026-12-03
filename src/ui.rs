@@ -22,6 +22,11 @@ pub(crate) const EDGE: Color = Color::Indexed(242);
 pub(crate) const EASY: Color = Color::LightGreen;
 pub(crate) const HARD: Color = Color::LightRed;
 pub(crate) const ORANGE: Color = Color::Indexed(208);
+/// Recessed series colours for weeks outside the selected one.
+pub(crate) const ACTUAL_DIM: Color = Color::Indexed(30);
+pub(crate) const PLAN_DIM: Color = Color::Indexed(61);
+pub(crate) const FATIGUE_DIM: Color = Color::Indexed(96);
+pub(crate) const FORM_DIM: Color = Color::Indexed(245);
 /// Pace and HR zones 1–7, cool to hot.
 pub(crate) const ZONES: [Color; 7] = [
     Color::Indexed(73),
@@ -311,13 +316,15 @@ fn volume(
             .or(report.current)
             .and_then(|current| current.checked_sub(i * capacity));
         let part = Rect::new(inner.x, inner.y + i as u16 * stride, inner.width, stride);
-        volume_plot(weeks, current, part, buf, (step, ticks), unit, &metric);
+        let mark = (current, day.is_some());
+        volume_plot(weeks, mark, part, buf, (step, ticks), unit, &metric);
     }
 }
 
+/// `current` is marked on the axis; when it is a selection it is bracketed and other weeks recede.
 fn volume_plot(
     weeks: &[crate::data::Week],
-    current: Option<usize>,
+    (current, chosen): (Option<usize>, bool),
     area: Rect,
     buf: &mut Buffer,
     (step, ticks): (u16, u16),
@@ -351,7 +358,18 @@ fn volume_plot(
         } else {
             week.start.format("%d").to_string()
         };
-        let style = if Some(i as usize) == current {
+        let selected = Some(i as usize) == current;
+        let (act, pln) = if chosen && !selected {
+            (ACTUAL_DIM, PLAN_DIM)
+        } else {
+            (ACTUAL, PLAN)
+        };
+        if selected && chosen {
+            for x in x + u16::from(size > 2)..x + size - u16::from(size > 2) {
+                buf[(x, plot.y + bar_height)].set_symbol("━").set_fg(ACTUAL);
+            }
+        }
+        let style = if selected {
             buf[(x + size / 2, plot.y + bar_height)]
                 .set_symbol("◆")
                 .set_fg(ACTUAL);
@@ -380,9 +398,9 @@ fn volume_plot(
                 }
             };
             let values = Line::from(vec![
-                Span::styled(fmt(&week.actual, actual), ACTUAL),
+                Span::styled(fmt(&week.actual, actual), act),
                 Span::raw("/"),
-                Span::styled(fmt(&week.plan, plan), PLAN),
+                Span::styled(fmt(&week.plan, plan), pln),
             ]);
             Paragraph::new(values)
                 .centered()
@@ -399,9 +417,11 @@ fn volume_plot(
         }
         let width = 2 * bar + gap;
         let x = x + (size - width) / 2;
-        for (x, value, color) in [(x, actual, ACTUAL), (x + bar + gap, plan, PLAN)] {
+        for (x, value, color, planned) in
+            [(x, actual, act, false), (x + bar + gap, plan, pln, true)]
+        {
             let mut glyphs = ratatui::symbols::bar::NINE_LEVELS;
-            if color == PLAN {
+            if planned {
                 glyphs.full = "▓";
             }
             BarChart::default()
@@ -756,6 +776,32 @@ mod tests {
             assert_eq!(view.matches("Fit 30.42").count(), 2);
             assert!(buf.content.iter().all(|cell| cell.bg == Color::Reset));
         }
+    }
+
+    #[test]
+    fn selected_week_stays_lit_and_bracketed_while_other_weeks_recede() {
+        let report = sample();
+        let dim = [ACTUAL_DIM, PLAN_DIM, FATIGUE_DIM, FORM_DIM];
+        let (buf, panels) = dashboard(&report, 140, Some(23), false);
+        let cells = |area: Rect| {
+            let buf = &buf;
+            (area.y..area.bottom())
+                .flat_map(move |y| (area.x..area.right()).map(move |x| &buf[(x, y)]))
+        };
+        for &chart in &panels[2..] {
+            assert!(cells(chart).any(|c| c.symbol() == "━" && c.fg == ACTUAL));
+            assert!(cells(chart).any(|c| dim.contains(&c.fg)));
+        }
+        let bars = |color| {
+            cells(panels[2])
+                .filter(|c| c.symbol() == "█" && c.fg == color)
+                .count()
+        };
+        assert!(bars(ACTUAL) > 0 && bars(ACTUAL_DIM) > bars(ACTUAL));
+
+        let unselected = render(&report, 140);
+        assert!(unselected.content.iter().all(|c| !dim.contains(&c.fg)));
+        assert!(!text(&unselected, false).contains('━'));
     }
 
     #[test]

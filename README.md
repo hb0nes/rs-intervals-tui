@@ -4,7 +4,7 @@ Weekly running dashboard: actual vs. planned load, distance, moving time, and ea
 
 Requires Rust, Bash, and curl on macOS or Linux. Supply your Intervals.icu API key through the `INTERVALS_API_KEY` environment variable, then run `./intervals-weeks.sh`. The default window is four weeks on either side of today; pass `2` for two on either side.
 
-- `j` / `k`: select a week and update all charts; on the Days panel, select a day.
+- `j` / `k`: select a week (its Monday, or today in the current week); the charts light that week and dim the rest. On the Days panel, select a day.
 - `h` / `l` or `Tab` / `Shift-Tab`: cycle panels.
 - `Ctrl-O`: switch the Days panel between rows and cards.
 - `Ctrl-D` / `Ctrl-U`: scroll half a page.

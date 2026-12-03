@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::{
     data::{Condition, Report},
-    ui::{ACTUAL, EDGE, FATIGUE, MUTED, form_zone, panel},
+    ui::{ACTUAL, ACTUAL_DIM, EDGE, FATIGUE, FATIGUE_DIM, FORM_DIM, MUTED, form_zone, panel},
 };
 
 #[derive(Clone, Copy)]
@@ -19,9 +19,16 @@ pub enum Metric {
     Form,
 }
 
+struct Segment {
+    points: Vec<(f64, f64)>,
+    color: Color,
+    projected: bool,
+}
+
 struct Series {
     values: Vec<Option<(f64, bool)>>,
     color: Color,
+    dim: Color,
 }
 
 pub fn render(
@@ -133,19 +140,26 @@ fn plot(
         },
         buf,
     );
-    let make = |get: fn(Condition) -> f64, color| Series {
+    let make = |get: fn(Condition) -> f64, color, dim| Series {
         values: report
             .days
             .iter()
             .map(|day| day.map(|p| (get(p), p.projected)))
             .collect(),
         color,
+        dim,
     };
     let series = if is_form {
-        vec![make(Condition::form, Color::White)]
+        vec![make(Condition::form, Color::White, FORM_DIM)]
     } else {
-        vec![make(|p| p.fitness, ACTUAL), make(|p| p.fatigue, FATIGUE)]
+        vec![
+            make(|p| p.fitness, ACTUAL, ACTUAL_DIM),
+            make(|p| p.fatigue, FATIGUE, FATIGUE_DIM),
+        ]
     };
+    // Days outside the selected week recede.
+    let week = selected.map(|i| i / 7 * 7..(i / 7 * 7 + 7).min(report.days.len()));
+    let inside = |i: usize| week.as_ref().is_none_or(|w| w.contains(&i));
     let [lo, hi] = bounds(&series, is_form);
     let width = 5;
     let graph = Rect::new(
@@ -171,45 +185,67 @@ fn plot(
                 .data(marker),
         );
     }
-    let segments: Vec<_> = series
-        .iter()
-        .flat_map(|s| {
-            let color = s.color;
-            let mut points = Vec::new();
-            let mut projected = Vec::new();
-            let mut line = Vec::new();
-            for (i, v) in s.values.iter().copied().enumerate() {
-                match v {
-                    Some((y, false)) => line.push((i as f64, y)),
-                    gap => {
-                        if !line.is_empty() {
-                            points.push((std::mem::take(&mut line), color, false));
+    // Dim and lit layers; lit draws last so it wins shared cells.
+    let mut layers: [Vec<Segment>; 2] = [Vec::new(), Vec::new()];
+    for s in &series {
+        let mut add = |points, bright: bool, projected| {
+            layers[usize::from(bright)].push(Segment {
+                points,
+                color: if bright { s.color } else { s.dim },
+                projected,
+            })
+        };
+        let mut line = Vec::new();
+        let mut bright = true;
+        let mut projected = [Vec::new(), Vec::new()];
+        for (i, v) in s.values.iter().copied().enumerate() {
+            match v {
+                Some((y, false)) => {
+                    let point = (i as f64, y);
+                    let here = inside(i);
+                    // The stroke across a week edge belongs to the dim side.
+                    if !line.is_empty() && here != bright {
+                        let last = *line.last().unwrap();
+                        if here {
+                            line.push(point);
                         }
-                        if let Some((y, true)) = gap {
-                            projected.push((i as f64, y));
+                        add(std::mem::take(&mut line), bright, false);
+                        if !here {
+                            line.push(last);
                         }
+                    }
+                    bright = here;
+                    line.push(point);
+                }
+                gap => {
+                    if !line.is_empty() {
+                        add(std::mem::take(&mut line), bright, false);
+                    }
+                    if let Some((y, true)) = gap {
+                        projected[usize::from(inside(i))].push((i as f64, y));
                     }
                 }
             }
-            if !line.is_empty() {
-                points.push((line, color, false));
+        }
+        if !line.is_empty() {
+            add(line, bright, false);
+        }
+        for (bright, points) in [false, true].into_iter().zip(projected) {
+            if !points.is_empty() {
+                add(points, bright, true);
             }
-            if !projected.is_empty() {
-                points.push((projected, color, true));
-            }
-            points
-        })
-        .collect();
-    datasets.extend(segments.iter().map(|(points, color, projected)| {
+        }
+    }
+    datasets.extend(layers.iter().flatten().map(|segment| {
         Dataset::default()
-            .style(*color)
-            .data(points)
-            .marker(if *projected {
+            .style(segment.color)
+            .data(&segment.points)
+            .marker(if segment.projected {
                 Marker::Dot
             } else {
                 Marker::Braille
             })
-            .graph_type(if *projected {
+            .graph_type(if segment.projected {
                 GraphType::Scatter
             } else {
                 GraphType::Line
@@ -270,11 +306,18 @@ fn plot(
             .fg(MUTED)
             .render(labels, buf);
     }
+    let column =
+        |day: usize| graph.x + (day as f64 / day_max * f64::from(graph.width - 1)).round() as u16;
+    if let Some(week) = &week {
+        for x in column(week.start)..=column(week.end - 1) {
+            buf[(x, axis.y)].set_symbol("━").set_fg(ACTUAL);
+        }
+    }
     if let Some(today) = cursor {
-        let x = graph.x + (today as f64 / day_max * f64::from(graph.width - 1)).round() as u16;
+        let x = column(today);
         buf[(x, axis.y)]
             .set_symbol(if selected.is_some() { "◆" } else { "▲" })
-            .set_fg(MUTED);
+            .set_fg(if selected.is_some() { ACTUAL } else { MUTED });
         if x >= graph.x + 8 && x + 8 < graph.right() {
             Paragraph::new(date_label(report, today))
                 .fg(MUTED)
