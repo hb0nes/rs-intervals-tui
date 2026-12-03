@@ -2,7 +2,7 @@ use std::{fs, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::graph;
+use crate::{graph, theme::Theme};
 
 /// Display choices that persist between runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +10,7 @@ use crate::graph;
 pub struct Settings {
     pub graph: graph::Style,
     pub cards: bool,
+    pub theme: Theme,
 }
 
 impl Settings {
@@ -50,7 +51,8 @@ mod tests {
             s,
             Settings {
                 graph: graph::Style::Lines,
-                cards: false
+                cards: false,
+                theme: Theme::Classic,
             }
         );
         assert_eq!(

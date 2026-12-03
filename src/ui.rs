@@ -590,6 +590,7 @@ fn sgr(color: Color, background: bool) -> String {
         Color::LightCyan => (base + 66).to_string(),
         Color::White => (base + 67).to_string(),
         Color::Indexed(i) => format!("{};5;{i}", base + 8),
+        Color::Rgb(r, g, b) => format!("{};2;{r};{g};{b}", base + 8),
         _ => (base + 9).to_string(),
     }
 }
@@ -628,10 +629,16 @@ pub fn text(buf: &Buffer, color: bool) -> String {
     out
 }
 
+fn themed(report: &Report, width: u16, settings: &Settings) -> Buffer {
+    let mut buf = render(report, width, settings);
+    settings.theme.apply(&mut buf);
+    buf
+}
+
 pub fn print(report: &Report, width: u16, color: bool, settings: &Settings) -> io::Result<()> {
     io::stdout()
         .lock()
-        .write_all(text(&render(report, width, settings), color).as_bytes())
+        .write_all(text(&themed(report, width, settings), color).as_bytes())
 }
 
 #[cfg(test)]

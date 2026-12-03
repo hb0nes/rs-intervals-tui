@@ -79,6 +79,7 @@ impl View {
                     };
                 }
                 KeyCode::Char('g') => self.settings.graph = self.settings.graph.next(),
+                KeyCode::Char('t') => self.settings.theme = self.settings.theme.next(),
                 KeyCode::Char('o') if self.detail.is_none() && self.zoom.is_none() => {
                     self.settings.cards = !self.settings.cards;
                     self.reveal = Some(Reveal::Panel);
@@ -432,7 +433,11 @@ impl View {
             }
         }
         let label = Span::styled(label, Style::new().fg(ACCENT).bold());
-        let help = format!("{help} · Ctrl-G graphs: {}", self.settings.graph.name());
+        let help = format!(
+            "{help} · Ctrl-G graphs: {} · Ctrl-T theme: {}",
+            self.settings.graph.name(),
+            self.settings.theme.name()
+        );
         let lines = if footer > 1 {
             vec![Line::from(label), Line::raw(help)]
         } else {
@@ -442,6 +447,7 @@ impl View {
             Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
             Rect::new(0, height, width, footer),
         );
+        self.settings.theme.apply(frame.buffer_mut());
         if !color {
             for cell in &mut frame.buffer_mut().content {
                 cell.fg = Color::Reset;
