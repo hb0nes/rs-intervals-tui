@@ -10,6 +10,7 @@ use ratatui::{
 
 use crate::{
     data::{Condition, Report},
+    graph::{self, Trace},
     ui::{ACTUAL, ACTUAL_DIM, EDGE, FATIGUE, FATIGUE_DIM, FORM_DIM, MUTED, form_zone, panel},
 };
 
@@ -19,11 +20,8 @@ pub enum Metric {
     Form,
 }
 
-struct Segment {
-    points: Vec<(f64, f64)>,
-    color: Color,
-    projected: bool,
-}
+/// Points of one series in one colour.
+type Stroke = (Vec<(f64, f64)>, Color);
 
 struct Series {
     values: Vec<Option<(f64, bool)>>,
@@ -37,6 +35,7 @@ pub fn render(
     buf: &mut Buffer,
     metric: Metric,
     selected: Option<usize>,
+    style: graph::Style,
 ) {
     let is_form = matches!(metric, Metric::Form);
     let block = panel(if is_form {
@@ -66,7 +65,7 @@ pub fn render(
             ];
         }
         if report.days.iter().any(Option::is_some) {
-            plot(report, inner, buf, metric, lines, selected);
+            plot(report, inner, buf, metric, lines, selected, style);
         } else {
             Paragraph::new(lines).render(inner, buf);
         }
@@ -90,7 +89,7 @@ pub fn render(
             .render(inner, buf);
             return;
         }
-        plot(report, inner, buf, metric, Vec::new(), None);
+        plot(report, inner, buf, metric, Vec::new(), None, style);
         return;
     };
     let date = if Some(i) == report.today_index {
@@ -114,7 +113,15 @@ pub fn render(
             Span::styled(format!("  Fatigue {:.0}", current.fatigue), FATIGUE),
         ]
     };
-    plot(report, inner, buf, metric, vec![Line::from(summary)], None);
+    plot(
+        report,
+        inner,
+        buf,
+        metric,
+        vec![Line::from(summary)],
+        None,
+        style,
+    );
 }
 
 fn date_label(report: &Report, day: usize) -> String {
@@ -130,6 +137,7 @@ fn plot(
     metric: Metric,
     summary: Vec<Line<'_>>,
     selected: Option<usize>,
+    style: graph::Style,
 ) {
     let is_form = matches!(metric, Metric::Form);
     let summary_height = (summary.len() as u16).max(1);
@@ -171,30 +179,34 @@ fn plot(
     let day_max = (report.days.len() - 1) as f64;
     let cursor = selected.or(report.today_index);
     let marker = cursor.map(|i| [(i as f64, lo), (i as f64, hi)]);
-    let mut datasets = Vec::new();
+    let chart = |datasets: Vec<Dataset<'_>>, buf: &mut Buffer| {
+        Chart::new(datasets)
+            .x_axis(Axis::default().bounds([0., day_max]))
+            .y_axis(Axis::default().bounds([lo, hi]))
+            .legend_position(None)
+            .render(graph, buf);
+    };
     if let Some(marker) = &marker {
-        datasets.push(
-            Dataset::default()
-                .graph_type(GraphType::Line)
-                .marker(Marker::Custom(if selected.is_some() {
-                    '│'
-                } else {
-                    '┊'
-                }))
-                .style(if selected.is_some() { ACTUAL } else { EDGE })
-                .data(marker),
+        chart(
+            vec![
+                Dataset::default()
+                    .graph_type(GraphType::Line)
+                    .marker(Marker::Custom(if selected.is_some() {
+                        '│'
+                    } else {
+                        '┊'
+                    }))
+                    .style(if selected.is_some() { ACTUAL } else { EDGE })
+                    .data(marker),
+            ],
+            buf,
         );
     }
-    // Dim and lit layers; lit draws last so it wins shared cells.
-    let mut layers: [Vec<Segment>; 2] = [Vec::new(), Vec::new()];
+    // Per series, dim traces come first so the selected week's colour wins where they meet.
+    let mut lines: Vec<Vec<Stroke>> = Vec::new();
+    let mut dots: Vec<Stroke> = Vec::new();
     for s in &series {
-        let mut add = |points, bright: bool, projected| {
-            layers[usize::from(bright)].push(Segment {
-                points,
-                color: if bright { s.color } else { s.dim },
-                projected,
-            })
-        };
+        let mut traces: [Vec<Vec<(f64, f64)>>; 2] = Default::default();
         let mut line = Vec::new();
         let mut bright = true;
         let mut projected = [Vec::new(), Vec::new()];
@@ -209,7 +221,7 @@ fn plot(
                         if here {
                             line.push(point);
                         }
-                        add(std::mem::take(&mut line), bright, false);
+                        traces[usize::from(bright)].push(std::mem::take(&mut line));
                         if !here {
                             line.push(last);
                         }
@@ -219,7 +231,7 @@ fn plot(
                 }
                 gap => {
                     if !line.is_empty() {
-                        add(std::mem::take(&mut line), bright, false);
+                        traces[usize::from(bright)].push(std::mem::take(&mut line));
                     }
                     if let Some((y, true)) = gap {
                         projected[usize::from(inside(i))].push((i as f64, y));
@@ -228,29 +240,31 @@ fn plot(
             }
         }
         if !line.is_empty() {
-            add(line, bright, false);
+            traces[usize::from(bright)].push(line);
         }
-        for (bright, points) in [false, true].into_iter().zip(projected) {
-            if !points.is_empty() {
-                add(points, bright, true);
-            }
-        }
+        let [dim, lit] = traces;
+        lines.push(
+            dim.into_iter()
+                .map(|t| (t, s.dim))
+                .chain(lit.into_iter().map(|t| (t, s.color)))
+                .collect(),
+        );
+        let [dim, lit] = projected;
+        dots.extend([(dim, s.dim), (lit, s.color)]);
     }
-    datasets.extend(layers.iter().flatten().map(|segment| {
-        Dataset::default()
-            .style(segment.color)
-            .data(&segment.points)
-            .marker(if segment.projected {
-                Marker::Dot
-            } else {
-                Marker::Braille
-            })
-            .graph_type(if segment.projected {
-                GraphType::Scatter
-            } else {
-                GraphType::Line
-            })
-    }));
+    let traces: Vec<Vec<Trace>> = lines
+        .iter()
+        .map(|series| {
+            series
+                .iter()
+                .map(|(points, color)| Trace {
+                    points,
+                    color: *color,
+                })
+                .collect()
+        })
+        .collect();
+    crate::graph::draw(buf, graph, style, [0., day_max], [lo, hi], &traces);
     let selected_points: Vec<_> = selected
         .into_iter()
         .flat_map(|i| {
@@ -259,17 +273,24 @@ fn plot(
                 .filter_map(move |s| s.values[i].map(|(y, _)| ([(i as f64, y)], s.color)))
         })
         .collect();
-    datasets.extend(selected_points.iter().map(|(point, color)| {
-        Dataset::default()
-            .marker(Marker::Custom('◆'))
-            .style(*color)
-            .data(point)
-    }));
-    Chart::new(datasets)
-        .x_axis(Axis::default().bounds([0., day_max]))
-        .y_axis(Axis::default().bounds([lo, hi]))
-        .legend_position(None)
-        .render(graph, buf);
+    let overlay = dots
+        .iter()
+        .filter(|(points, _)| !points.is_empty())
+        .map(|(points, color)| {
+            Dataset::default()
+                .marker(Marker::Dot)
+                .graph_type(GraphType::Scatter)
+                .style(*color)
+                .data(points)
+        })
+        .chain(selected_points.iter().map(|(point, color)| {
+            Dataset::default()
+                .marker(Marker::Custom('◆'))
+                .style(*color)
+                .data(point)
+        }))
+        .collect();
+    chart(overlay, buf);
 
     let row = |value: f64| ((hi - value) / (hi - lo) * f64::from(graph.height - 1)).round() as u16;
     if is_form {

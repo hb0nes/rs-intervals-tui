@@ -2,16 +2,14 @@ use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Rect},
     style::{Color, Style, Stylize},
-    symbols::Marker,
     text::{Line, Span},
-    widgets::{
-        Axis, Block, BorderType, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, Widget,
-    },
+    widgets::{Block, BorderType, Cell, Paragraph, Row, Table, Widget},
 };
 
 use crate::{
     data::{Planned, Report, Run, Stats, Step, Streams, Zones},
     days::{DASHED, clock, pace, profile, status, zone_color},
+    graph::{self, Trace},
     ui::{ACTUAL, EDGE, FATIGUE, HARD, MUTED, ORANGE, PLAN, panel},
 };
 
@@ -76,8 +74,8 @@ pub fn render(
     pair: usize,
     cursor: &Cursor,
     load: Option<&Load>,
-    width: u16,
-    height: u16,
+    style: graph::Style,
+    (width, height): (u16, u16),
 ) -> (Buffer, Frame) {
     let (run, plan) = pair_of(report, day, pair);
     let streams = match load {
@@ -146,7 +144,7 @@ pub fn render(
         summary(run, Rect::new(0, y, width, 3), &mut buf);
         y += 3;
         let area = Rect::new(0, y, width, charts_height);
-        frame = charts(run, load, cursor, &report.zones, area, &mut buf);
+        frame = charts(run, load, cursor, &report.zones, style, area, &mut buf);
         y += charts_height;
         range(run, streams, cursor, Rect::new(0, y, width, 4), &mut buf);
         y += 4;
@@ -288,30 +286,24 @@ fn segments(points: impl Iterator<Item = (f64, Option<f64>, u8)>) -> Vec<(Vec<(f
 fn plot(
     area: Rect,
     buf: &mut Buffer,
+    style: graph::Style,
     span: f64,
-    [lo, hi]: [f64; 2],
+    bounds: [f64; 2],
     series: &[(Vec<(f64, f64)>, u8)],
     fallback: Color,
 ) {
-    let datasets = series
+    let traces = series
         .iter()
-        .map(|(points, zone)| {
-            Dataset::default()
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(if *zone == 0 {
-                    fallback
-                } else {
-                    zone_color(*zone)
-                })
-                .data(points)
+        .map(|(points, zone)| Trace {
+            points,
+            color: if *zone == 0 {
+                fallback
+            } else {
+                zone_color(*zone)
+            },
         })
         .collect();
-    Chart::new(datasets)
-        .x_axis(Axis::default().bounds([0.0, span]))
-        .y_axis(Axis::default().bounds([lo, hi]))
-        .legend_position(None)
-        .render(area, buf);
+    graph::draw(buf, area, style, [0.0, span], bounds, &[traces]);
 }
 
 fn ticks(buf: &mut Buffer, x: u16, area: Rect, [lo, hi]: [f64; 2], values: &[(f64, String)]) {
@@ -335,6 +327,7 @@ fn charts(
     load: Option<&Load>,
     cursor: &Cursor,
     zones: &Zones,
+    style: graph::Style,
     area: Rect,
     buf: &mut Buffer,
 ) -> Frame {
@@ -405,7 +398,7 @@ fn charts(
                 b.speed.and_then(|s| zones.speed_zone(s)).unwrap_or(0),
             )
         }));
-        plot(pace_area, buf, span, bounds, &series, ACTUAL);
+        plot(pace_area, buf, style, span, bounds, &series, ACTUAL);
         let (fast, slow) = (1_000.0 / bounds[1], 1_000.0 / bounds[0]);
         let step = if slow - fast > 240.0 { 60.0 } else { 30.0 };
         let labels: Vec<_> = (0..)
@@ -424,7 +417,7 @@ fn charts(
                 .iter()
                 .map(|b| (b.x, b.hr, b.hr.and_then(|h| zones.hr_zone(h)).unwrap_or(0))),
         );
-        plot(hr_area, buf, span, [lo, hi], &series, FATIGUE);
+        plot(hr_area, buf, style, span, [lo, hi], &series, FATIGUE);
         let step = if (hi - lo) / 10.0 <= f64::from(hr_height) {
             10.0
         } else {
@@ -814,7 +807,15 @@ pub(crate) mod tests {
             at: 700,
             ..Cursor::default()
         };
-        let (buf, frame) = render(&report, 3, 0, &cursor, Some(&streams), 120, 40);
+        let (buf, frame) = render(
+            &report,
+            3,
+            0,
+            &cursor,
+            Some(&streams),
+            graph::Style::Braille,
+            (120, 40),
+        );
         assert_eq!((frame.graph, frame.samples), (111, 2700));
         let plain = text(&buf, false);
         for needle in [
@@ -847,7 +848,16 @@ pub(crate) mod tests {
         cursor.lap = Some(1);
         cursor.range = Some((660, 960));
         let plain = text(
-            &render(&report, 3, 0, &cursor, Some(&streams), 120, 40).0,
+            &render(
+                &report,
+                3,
+                0,
+                &cursor,
+                Some(&streams),
+                graph::Style::Braille,
+                (120, 40),
+            )
+            .0,
             false,
         );
         assert!(
@@ -872,14 +882,32 @@ pub(crate) mod tests {
         let report = report();
         let cursor = Cursor::default();
         let pending = text(
-            &render(&report, 3, 0, &cursor, Some(&Load::Pending), 100, 30).0,
+            &render(
+                &report,
+                3,
+                0,
+                &cursor,
+                Some(&Load::Pending),
+                graph::Style::Braille,
+                (100, 30),
+            )
+            .0,
             false,
         );
         assert!(pending.contains("Loading streams for Sub-T 4x5m…"));
         assert!(pending.contains("…"));
         let failed = Load::Failed("HTTP 404".into());
         let failed = text(
-            &render(&report, 3, 0, &cursor, Some(&failed), 100, 30).0,
+            &render(
+                &report,
+                3,
+                0,
+                &cursor,
+                Some(&failed),
+                graph::Style::Braille,
+                (100, 30),
+            )
+            .0,
             false,
         );
         assert!(failed.contains("Could not load streams: HTTP 404"));

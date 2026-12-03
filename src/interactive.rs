@@ -13,6 +13,7 @@ use ratatui::{
 use crate::{
     data::{Report, Streams},
     detail::{self, Cursor, Load},
+    settings::Settings,
     ui::{self, ACTUAL, DAYS, PANEL_NAMES},
 };
 
@@ -30,7 +31,7 @@ struct View {
     dashboard_top: u16,
     height: u16,
     reveal: Option<Reveal>,
-    cards: bool,
+    settings: Settings,
     zoom: Option<Zoom>,
     detail: Option<Detail>,
 }
@@ -50,9 +51,10 @@ struct Detail {
 }
 
 impl View {
-    fn new(report: &Report) -> Self {
+    fn new(report: &Report, settings: Settings) -> Self {
         Self {
             day: report.today_index.unwrap_or(0),
+            settings,
             ..Self::default()
         }
     }
@@ -74,8 +76,9 @@ impl View {
                         top.saturating_sub(step)
                     };
                 }
+                KeyCode::Char('g') => self.settings.graph = self.settings.graph.next(),
                 KeyCode::Char('o') if self.detail.is_none() && self.zoom.is_none() => {
-                    self.cards = !self.cards;
+                    self.settings.cards = !self.settings.cards;
                     self.reveal = Some(Reveal::Panel);
                 }
                 _ => {}
@@ -294,8 +297,8 @@ impl View {
                 open.pair,
                 &open.cursor,
                 load,
-                width,
-                height,
+                self.settings.graph,
+                (width, height),
             );
             open.frame = info;
             if info.samples > 0 {
@@ -324,9 +327,9 @@ impl View {
             let source = ui::zoom(
                 &window,
                 self.focus,
-                width,
-                height,
+                (width, height),
                 self.day - zoom.start * 7,
+                &self.settings,
             );
             zoom.top = zoom.top.min(source.area.height.saturating_sub(height));
             (
@@ -336,7 +339,7 @@ impl View {
                 " h/l pan · j/k weeks · Tab/⇧Tab panels · Ctrl-D/U scroll · q/Esc back",
             )
         } else {
-            let (mut source, panels) = ui::dashboard(report, width, Some(self.day), self.cards);
+            let (mut source, panels) = ui::dashboard(report, width, Some(self.day), &self.settings);
             let panel = panels[self.focus];
             for x in panel.x..panel.right() {
                 for y in [panel.y, panel.bottom() - 1] {
@@ -388,6 +391,7 @@ impl View {
             }
         }
         let label = Span::styled(label, Style::new().fg(ACTUAL).bold());
+        let help = format!("{help} · Ctrl-G graphs: {}", self.settings.graph.name());
         let lines = if footer > 1 {
             vec![Line::from(label), Line::raw(help)]
         } else {
@@ -410,7 +414,7 @@ impl View {
 pub fn run(report: &Report, color: bool) -> io::Result<()> {
     let result = (|| {
         let mut terminal = ratatui::try_init()?;
-        let mut view = View::new(report);
+        let mut view = View::new(report, Settings::load());
         let mut streams: HashMap<String, Load> = HashMap::new();
         let (sender, receiver) = mpsc::channel();
         let mut dirty = true;
@@ -439,8 +443,13 @@ pub fn run(report: &Report, color: bool) -> io::Result<()> {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let opening = view.detail.is_none();
+                    let before = view.settings;
                     if !view.press(key, report) {
                         break;
+                    }
+                    if view.settings != before {
+                        // Unsaved, the choice still holds for this session.
+                        let _ = view.settings.save();
                     }
                     if opening && view.detail.is_some() {
                         streams.retain(|_, load| !matches!(load, Load::Failed(_)));
@@ -476,7 +485,7 @@ mod tests {
     #[test]
     fn weeks_and_chart_focus_move_independently() {
         let report = report();
-        let mut view = View::new(&report);
+        let mut view = View::new(&report, Settings::default());
         view.press(char_key('j'), &report);
         assert_eq!(
             (view.day, view.focus),
@@ -522,7 +531,7 @@ mod tests {
     #[test]
     fn control_scroll_moves_half_a_page_and_survives_redraw() {
         let report = report();
-        let mut view = View::new(&report);
+        let mut view = View::new(&report, Settings::default());
         let mut terminal = Terminal::new(TestBackend::new(140, 25)).unwrap();
         let streams = HashMap::new();
         let mut draw = |view: &mut View| {
@@ -555,7 +564,7 @@ mod tests {
         };
         let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         for (to, focus) in [(char_key('h'), 0), (char_key('l'), 2)] {
-            let mut view = View::new(&report);
+            let mut view = View::new(&report, Settings::default());
             view.press(char_key('l'), &report);
             for _ in 0..3 {
                 view.press(down, &report);
@@ -575,7 +584,7 @@ mod tests {
     #[test]
     fn days_panel_opens_a_day_and_measures_marked_ranges_and_laps() {
         let report = crate::detail::tests::report();
-        let mut view = View::new(&report);
+        let mut view = View::new(&report, Settings::default());
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let mut streams = HashMap::new();
         view.press(char_key('l'), &report);
@@ -597,7 +606,7 @@ mod tests {
         terminal
             .draw(|f| view.draw(f, &report, &streams, false))
             .unwrap();
-        assert!(view.cards && screen(&terminal).contains("✓ 115%"));
+        assert!(view.settings.cards && screen(&terminal).contains("✓ 115%"));
 
         view.press(key(KeyCode::Enter), &report);
         terminal

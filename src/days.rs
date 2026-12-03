@@ -36,37 +36,94 @@ pub(crate) fn zone_color(zone: u8) -> Color {
         .unwrap_or(EDGE)
 }
 
-/// Zone profile: each column takes the zone that fills most of its time; taller and warmer is harder.
+/// Zone profile: columns follow time, but every step keeps a column so short recoveries still
+/// split the reps; taller and warmer is harder.
 pub(crate) fn profile(buf: &mut Buffer, area: Rect, segments: &[(f64, u8)]) {
     const HEIGHT: [f64; 8] = [0.15, 0.25, 0.42, 0.6, 0.75, 0.88, 1.0, 1.0];
-    let total: f64 = segments.iter().map(|s| s.0).sum();
-    if total <= 0.0 || area.width == 0 || area.height == 0 {
+    if area.height == 0 {
         return;
     }
-    for x in 0..area.width {
-        let a = total * f64::from(x) / f64::from(area.width);
-        let b = total * f64::from(x + 1) / f64::from(area.width);
-        let mut t = 0.0;
-        let mut best = (0.0, 0);
-        for &(secs, zone) in segments {
-            let overlap = (b.min(t + secs) - a.max(t)).max(0.0);
-            if overlap > best.0 || (overlap > 0.0 && overlap == best.0 && zone > best.1) {
-                best = (overlap, zone);
-            }
-            t += secs;
-        }
-        let zone = best.1;
+    for (x, zone) in (area.x..).zip(spread(segments, area.width)) {
         let eighths =
             (HEIGHT[usize::from(zone.min(7))] * 8.0 * f64::from(area.height)).round() as u16;
         for row in 0..area.height {
             let fill = eighths.saturating_sub(8 * row).min(8);
             if fill > 0 {
-                buf[(area.x + x, area.bottom() - 1 - row)]
+                buf[(x, area.bottom() - 1 - row)]
                     .set_symbol(ratatui::symbols::bar::NINE_LEVELS.level(fill))
                     .set_fg(zone_color(zone));
             }
         }
     }
+}
+
+/// One zone per column. Runs of one zone merge, then each run gets its share of the width but
+/// never less than a column; when runs outnumber columns, each column takes its dominant zone.
+fn spread(segments: &[(f64, u8)], width: u16) -> Vec<u8> {
+    let mut runs: Vec<(f64, u8)> = Vec::new();
+    for &(secs, zone) in segments.iter().filter(|s| s.0 > 0.0) {
+        match runs.last_mut() {
+            Some(last) if last.1 == zone => last.0 += secs,
+            _ => runs.push((secs, zone)),
+        }
+    }
+    let total: f64 = runs.iter().map(|r| r.0).sum();
+    let width = usize::from(width);
+    if runs.is_empty() || width == 0 {
+        return Vec::new();
+    }
+    if runs.len() > width {
+        return (0..width)
+            .map(|x| {
+                let (a, b) = (
+                    total * x as f64 / width as f64,
+                    total * (x + 1) as f64 / width as f64,
+                );
+                let mut t = 0.0;
+                let mut best = (0.0, 0);
+                for &(secs, zone) in &runs {
+                    let overlap = (b.min(t + secs) - a.max(t)).max(0.0);
+                    if overlap > best.0 {
+                        best = (overlap, zone);
+                    }
+                    t += secs;
+                }
+                best.1
+            })
+            .collect();
+    }
+    // Rounding error goes to the longest runs, where a column more or less shows least,
+    // so equal reps stay equal.
+    let target: Vec<f64> = runs.iter().map(|r| r.0 / total * width as f64).collect();
+    let mut counts: Vec<usize> = target.iter().map(|t| (t.round() as usize).max(1)).collect();
+    let longest = |counts: &[usize], a: &usize, b: &usize| {
+        counts[*a]
+            .cmp(&counts[*b])
+            .then(target[*a].total_cmp(&target[*b]))
+    };
+    loop {
+        let used: usize = counts.iter().sum();
+        match used.cmp(&width) {
+            Ordering::Equal => break,
+            Ordering::Less => {
+                let i = (0..runs.len()).max_by(|a, b| longest(&counts, a, b));
+                counts[i.expect("runs exist")] += 1;
+            }
+            Ordering::Greater => {
+                // Of the longest, trim the one with the least time behind it.
+                let i = (0..runs.len()).filter(|&i| counts[i] > 1).max_by(|a, b| {
+                    counts[*a]
+                        .cmp(&counts[*b])
+                        .then(target[*b].total_cmp(&target[*a]))
+                });
+                counts[i.expect("runs fit the width")] -= 1;
+            }
+        }
+    }
+    runs.iter()
+        .zip(counts)
+        .flat_map(|(run, n)| std::iter::repeat_n(run.1, n))
+        .collect()
 }
 
 trait Level {
@@ -423,7 +480,14 @@ fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, selected: Op
         if slot == 7 {
             week_card(report, week, rect, buf);
         } else {
-            day_card(report, 7 * week + slot, rect, buf, selected);
+            let i = 7 * week + slot;
+            day_card(report, i, rect, buf, selected);
+            // A bar in the gutter left of the selected day, spanning its cards.
+            if selected == Some(i) {
+                for y in rect.y..rect.bottom() {
+                    buf[(rect.x - 1, y)].set_symbol("┃").set_fg(ACTUAL);
+                }
+            }
         }
     }
 }
@@ -767,6 +831,25 @@ mod tests {
             let run = plain.lines().position(|l| l.contains("7.5 km")).unwrap();
             let plan = plain.lines().position(|l| l.contains("6.7 km")).unwrap();
             assert_eq!(plan, run + 7, "{width}");
+            let lines: Vec<Vec<char>> = plain.lines().map(|l| l.chars().collect()).collect();
+            let head = lines
+                .iter()
+                .position(|l| l.windows(2).any(|w| w == ['▶', 'W']))
+                .unwrap();
+            let x = lines[head].iter().position(|&c| c == '▶').unwrap();
+            let bar: Vec<_> = lines.iter().map(|l| l[x - 1] == '┃').collect();
+            let card = usize::from(CARD_HEIGHT);
+            assert!(
+                bar[head..head + card].iter().all(|&b| b),
+                "{width}
+{plain}"
+            );
+            assert_eq!(
+                bar.iter().filter(|&&b| b).count(),
+                card,
+                "{width}
+{plain}"
+            );
             assert!(
                 plain.lines().all(|l| l.ends_with(['│', '╮', '╯'])),
                 "{width}\n{plain}"
@@ -778,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_picks_dominant_zone_and_scales_height() {
+    fn profile_scales_height_by_zone() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
         let area = buf.area;
         profile(&mut buf, area, &[(30.0, 1), (60.0, 4), (30.0, 1)]);
@@ -787,5 +870,32 @@ mod tests {
         assert_eq!(bottom, "▄██▄");
         assert_eq!(top, " ▄▄ ");
         assert_eq!(buf[(1, 1)].fg, ZONES[3]);
+    }
+
+    #[test]
+    fn profile_keeps_short_recoveries_between_reps() {
+        // The 4x5 min session from 12-03: 90 s recoveries in a 17-column card.
+        let laps = [
+            (661.0, 2),
+            (299.0, 3),
+            (90.0, 1),
+            (300.0, 4),
+            (90.0, 1),
+            (300.0, 4),
+            (90.0, 1),
+            (300.0, 4),
+            (90.0, 1),
+            (510.0, 2),
+        ];
+        let columns = spread(&laps, 17);
+        assert_eq!(columns.len(), 17);
+        let digits: String = columns.iter().map(u8::to_string).collect();
+        assert_eq!(digits, "22233144144144122");
+        assert_eq!(
+            spread(&laps, 6).len(),
+            6,
+            "too narrow: dominant zone per column"
+        );
+        assert_eq!(spread(&[(60.0, 2), (60.0, 2)], 3), [2, 2, 2]);
     }
 }
