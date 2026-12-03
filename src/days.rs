@@ -12,7 +12,7 @@ use ratatui::{
 
 use crate::{
     data::{Day, Planned, Report, Run, Session, Totals},
-    ui::{ACTUAL, EASY, EDGE, FATIGUE, HARD, MUTED, ORANGE, PLAN, ZONES, panel},
+    ui::{ACCENT, ACTUAL, EASY, EDGE, FATIGUE, HARD, MUTED, ORANGE, PLAN, TINT, ZONES, panel},
 };
 
 /// Narrowest card that still fits "6:14/km  147 bpm".
@@ -20,6 +20,8 @@ const CARD: u16 = 19;
 const CARD_HEIGHT: u16 = 13;
 /// Seven days plus the week summary.
 const SLOTS: usize = 8;
+
+const TINT_STYLE: Style = Style::new().bg(TINT);
 
 pub(crate) const DASHED: border::Set = border::Set {
     vertical_left: "╎",
@@ -200,7 +202,21 @@ fn lines(day: &Day) -> u16 {
         .max(1)
 }
 
-fn columns(width: u16) -> usize {
+/// Moves through the week's days laid out `cols` to a row, wrapping at every edge.
+pub(crate) fn step(slot: usize, direction: char, cols: usize) -> usize {
+    let cols = cols.max(1);
+    match direction {
+        'l' => (slot + 1) % 7,
+        'h' => (slot + 6) % 7,
+        'j' if slot + cols < 7 => slot + cols,
+        'j' => slot % cols,
+        'k' if slot >= cols => slot - cols,
+        'k' => (slot % cols..7).step_by(cols).next_back().unwrap_or(slot),
+        _ => slot,
+    }
+}
+
+pub(crate) fn columns(width: u16) -> usize {
     usize::from((width.saturating_sub(4) + 1) / (CARD + 1)).clamp(1, SLOTS)
 }
 
@@ -332,11 +348,14 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
         let day = &report.calendar[i];
         let is_selected = selected == Some(i);
         let is_today = report.today_index == Some(i);
-        let base = if is_selected || is_today {
+        let base = if is_selected {
+            Style::new().fg(ACCENT).bold()
+        } else if is_today {
             Style::new().fg(ACTUAL).bold()
         } else {
             Style::new()
         };
+        let first_row = y;
         let mark = if is_selected {
             "▶"
         } else if is_today {
@@ -354,10 +373,9 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
         if day.is_rest() {
             put(buf, rail_x, y, 4, Line::styled("rest", EDGE));
             y += 1;
-            continue;
         }
         let bold = |style: Style| if is_selected { style.bold() } else { style };
-        for pair in day.pairs() {
+        for pair in day.pairs().into_iter().filter(|_| !day.is_rest()) {
             let (status, status_color) = status(report, i, day, pair);
             let plan = pair.1.map(|p| (&day.plans[p].session, PLAN, "╎", "plan"));
             let run = pair.0.map(|r| (&day.runs[r].session, ACTUAL, "│", "run"));
@@ -416,6 +434,12 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
                 }
                 y += 1;
             }
+        }
+        if is_selected {
+            buf.set_style(
+                Rect::new(inner.x, first_row, inner.width, y - first_row),
+                TINT_STYLE,
+            );
         }
     }
     let week_data = &report.weeks[week];
@@ -482,10 +506,11 @@ fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, selected: Op
         } else {
             let i = 7 * week + slot;
             day_card(report, i, rect, buf, selected);
-            // A bar in the gutter left of the selected day, spanning its cards.
+            // The selected day is tinted, with a bar in the gutter to its left.
             if selected == Some(i) {
+                buf.set_style(rect, TINT_STYLE);
                 for y in rect.y..rect.bottom() {
-                    buf[(rect.x - 1, y)].set_symbol("┃").set_fg(ACTUAL);
+                    buf[(rect.x - 1, y)].set_symbol("┃").set_fg(ACCENT);
                 }
             }
         }
@@ -506,7 +531,9 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, selected: O
     } else {
         " "
     };
-    let style = if is_selected || is_today {
+    let style = if is_selected {
+        Style::new().fg(ACCENT).bold()
+    } else if is_today {
         Style::new().fg(ACTUAL).bold()
     } else {
         Style::new().bold()
@@ -857,6 +884,26 @@ mod tests {
             if std::env::var_os("INTERVALS_PREVIEW").is_some() {
                 println!("{width} columns\n{plain}");
             }
+        }
+    }
+
+    #[test]
+    fn selected_day_is_tinted_in_both_layouts() {
+        let report = week();
+        for cards in [false, true] {
+            let area = Rect::new(0, 0, 85, height(&report, 85, cards));
+            let mut buf = Buffer::empty(area);
+            render(&report, area, &mut buf, Some(9), cards);
+            let plain = text(&buf, false);
+            let head = plain.lines().position(|l| l.contains("▶Wed 02")).unwrap() as u16;
+            let tinted: Vec<u16> = (0..area.height)
+                .filter(|&y| (0..area.width).any(|x| buf[(x, y)].bg == TINT))
+                .collect();
+            assert!(tinted.contains(&head), "cards: {cards}");
+            assert!(!tinted.contains(&(head - 1)), "cards: {cards}");
+            let line = plain.lines().nth(usize::from(head)).unwrap();
+            let x = line.chars().position(|c| c == '▶').unwrap() as u16;
+            assert_eq!(buf[(x, head)].fg, ACCENT, "cards: {cards}");
         }
     }
 

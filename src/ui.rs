@@ -25,6 +25,10 @@ pub(crate) const EDGE: Color = Color::Indexed(242);
 pub(crate) const EASY: Color = Color::LightGreen;
 pub(crate) const HARD: Color = Color::LightRed;
 pub(crate) const ORANGE: Color = Color::Indexed(208);
+/// Selection and focus: the focused panel, the selected week and day, the cursor.
+pub(crate) const ACCENT: Color = Color::Indexed(177);
+/// Background tint behind the selected week row and the selected day.
+pub(crate) const TINT: Color = Color::Rgb(48, 30, 60);
 /// Recessed series colours for weeks outside the selected one.
 pub(crate) const ACTUAL_DIM: Color = Color::Indexed(30);
 pub(crate) const PLAN_DIM: Color = Color::Indexed(61);
@@ -176,7 +180,9 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
                 Cell::new(form),
             ])
         };
-        if selected || Some(i) == report.current {
+        if selected {
+            row.style(Style::new().fg(ACCENT).bg(TINT).bold())
+        } else if Some(i) == report.current {
             row.style(Style::new().fg(ACTUAL).bold())
         } else {
             row
@@ -291,7 +297,8 @@ fn volume(
             }
         };
         let line = Line::from(vec![
-            Span::styled(format!("◆ {}  ", week_label(week)), ACTUAL),
+            Span::styled("◆ ", ACCENT),
+            Span::styled(format!("{}  ", week_label(week)), ACTUAL),
             Span::styled(format!("A {}", value(&week.actual)), ACTUAL),
             Span::styled(format!("  P {}", value(&week.plan)), PLAN),
         ]);
@@ -369,14 +376,14 @@ fn volume_plot(
         };
         if selected && chosen {
             for x in x + u16::from(size > 2)..x + size - u16::from(size > 2) {
-                buf[(x, plot.y + bar_height)].set_symbol("━").set_fg(ACTUAL);
+                buf[(x, plot.y + bar_height)].set_symbol("━").set_fg(ACCENT);
             }
         }
         let style = if selected {
             buf[(x + size / 2, plot.y + bar_height)]
                 .set_symbol("◆")
-                .set_fg(ACTUAL);
-            Style::new().fg(ACTUAL).bold()
+                .set_fg(if chosen { ACCENT } else { ACTUAL });
+            Style::new().fg(if chosen { ACCENT } else { ACTUAL }).bold()
         } else {
             Style::new().fg(MUTED)
         };
@@ -763,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_week_links_exact_values_without_painting_the_background() {
+    fn selected_week_links_exact_values_and_only_tints_the_selection() {
         let mut report = sample();
         report.weeks[4].actual.km = 8.123;
         report.days[30] = Some(Condition {
@@ -784,7 +791,16 @@ mod tests {
                 assert!(view.contains(value), "{width} columns: missing {value}");
             }
             assert_eq!(view.matches("Fit 30.42").count(), 2);
-            assert!(buf.content.iter().all(|cell| cell.bg == Color::Reset));
+            assert!(
+                buf.content
+                    .iter()
+                    .all(|c| [Color::Reset, TINT].contains(&c.bg))
+            );
+            let tinted = |line: &str| {
+                let y = view.lines().position(|l| l.contains(line)).unwrap() as u16;
+                (0..buf.area.width).any(|x| buf[(x, y)].bg == TINT)
+            };
+            assert!(tinted("▶11-30") && !tinted("11-23"), "{width} columns");
         }
     }
 
@@ -799,7 +815,7 @@ mod tests {
                 .flat_map(move |y| (area.x..area.right()).map(move |x| &buf[(x, y)]))
         };
         for &chart in &panels[2..] {
-            assert!(cells(chart).any(|c| c.symbol() == "━" && c.fg == ACTUAL));
+            assert!(cells(chart).any(|c| c.symbol() == "━" && c.fg == ACCENT));
             assert!(cells(chart).any(|c| dim.contains(&c.fg)));
         }
         let bars = |color| {

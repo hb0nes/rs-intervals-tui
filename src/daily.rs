@@ -11,7 +11,9 @@ use ratatui::{
 use crate::{
     data::{Condition, Report},
     graph::{self, Trace},
-    ui::{ACTUAL, ACTUAL_DIM, EDGE, FATIGUE, FATIGUE_DIM, FORM_DIM, MUTED, form_zone, panel},
+    ui::{
+        ACCENT, ACTUAL, ACTUAL_DIM, EDGE, FATIGUE, FATIGUE_DIM, FORM_DIM, MUTED, form_zone, panel,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -196,7 +198,7 @@ fn plot(
                     } else {
                         '┊'
                     }))
-                    .style(if selected.is_some() { ACTUAL } else { EDGE })
+                    .style(if selected.is_some() { ACCENT } else { EDGE })
                     .data(marker),
             ],
             buf,
@@ -331,14 +333,14 @@ fn plot(
         |day: usize| graph.x + (day as f64 / day_max * f64::from(graph.width - 1)).round() as u16;
     if let Some(week) = &week {
         for x in column(week.start)..=column(week.end - 1) {
-            buf[(x, axis.y)].set_symbol("━").set_fg(ACTUAL);
+            buf[(x, axis.y)].set_symbol("━").set_fg(ACCENT);
         }
     }
     if let Some(today) = cursor {
         let x = column(today);
         buf[(x, axis.y)]
             .set_symbol(if selected.is_some() { "◆" } else { "▲" })
-            .set_fg(if selected.is_some() { ACTUAL } else { MUTED });
+            .set_fg(if selected.is_some() { ACCENT } else { MUTED });
         if x >= graph.x + 8 && x + 8 < graph.right() {
             Paragraph::new(date_label(report, today))
                 .fg(MUTED)

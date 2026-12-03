@@ -10,7 +10,7 @@ use crate::{
     data::{Planned, Report, Run, Stats, Step, Streams, Zones},
     days::{DASHED, clock, pace, profile, status, zone_color},
     graph::{self, Trace},
-    ui::{ACTUAL, EDGE, FATIGUE, HARD, MUTED, ORANGE, PLAN, panel},
+    ui::{ACCENT, ACTUAL, EDGE, FATIGUE, HARD, MUTED, ORANGE, PLAN, TINT, panel},
 };
 
 pub enum Load {
@@ -440,7 +440,7 @@ fn charts(
     let mark_color = if cursor.mark.is_some() {
         ORANGE
     } else {
-        ACTUAL
+        ACCENT
     };
     if let Some((a, b)) = highlight {
         for y in rows.clone() {
@@ -455,7 +455,7 @@ fn charts(
     for y in rows {
         let cell = &mut buf[(at, y)];
         if cell.symbol() == " " {
-            cell.set_symbol("│").set_fg(ACTUAL);
+            cell.set_symbol("│").set_fg(ACCENT);
         } else {
             cell.set_style(Style::new().fg(Color::White).bold());
         }
@@ -470,7 +470,7 @@ fn charts(
                 Style::new().fg(EDGE)
             });
     }
-    buf[(at, axis)].set_symbol("◆").set_fg(ACTUAL);
+    buf[(at, axis)].set_symbol("◆").set_fg(ACCENT);
 
     let labels = Rect::new(pace_area.x, axis + 1, graph, 1);
     for k in 0..=4u16 {
@@ -490,7 +490,7 @@ fn charts(
     let i = cursor.at.min(streams.len() - 1);
     let mut readout = vec![Span::styled(
         format!("◆ {}", clock_long(streams.time[i] - t0)),
-        Style::new().fg(ACTUAL).bold(),
+        Style::new().fg(ACCENT).bold(),
     )];
     if let Some(speed) = streams.speed[i] {
         let zone = zones.speed_zone(speed).unwrap_or(0);
@@ -580,7 +580,7 @@ fn range(run: &Run, streams: Option<&Streams>, cursor: &Cursor, area: Rect, buf:
                     .fg(if cursor.mark.is_some() {
                         ORANGE
                     } else {
-                        ACTUAL
+                        ACCENT
                     })
                     .bold(),
             )
@@ -638,7 +638,7 @@ fn laps(run: &Run, streams: Option<&Streams>, cursor: &Cursor, area: Rect, buf: 
             .fg(zone_color(zone)),
         ]);
         if selected {
-            row.style(Style::new().fg(ACTUAL).bold())
+            row.style(Style::new().fg(ACCENT).bg(TINT).bold())
         } else {
             row
         }
