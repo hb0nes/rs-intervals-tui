@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  printf 'Usage: intervals-weeks.sh [weeks_each_side: 0–12, default 4]\n'
+  exit 0
+fi
+if (( $# > 1 )) || [[ ! "${1:-4}" =~ ^([0-9]|1[0-2])$ ]]; then
+  printf 'Usage: intervals-weeks.sh [weeks_each_side: 0–12, default 4]\n' >&2
+  exit 2
+fi
+: "${INTERVALS_API_KEY:?Set INTERVALS_API_KEY to your Intervals.icu API key}"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+bin="$SCRIPT_DIR/target/debug/intervals-weeks"
+for source in "$SCRIPT_DIR"/{Cargo.toml,Cargo.lock,src/*.rs}; do
+  if [[ ! -x "$bin" || "$source" -nt "$bin" ]]; then
+    env -u INTERVALS_API_KEY CARGO_TARGET_DIR="$SCRIPT_DIR/target" cargo build --locked --quiet --manifest-path "$SCRIPT_DIR/Cargo.toml"
+    break
+  fi
+done
+
+color=plain
+if [[ -z "${NO_COLOR:-}" && ( -n "${FORCE_COLOR:-}" || ( -t 1 && "${TERM:-}" != dumb ) ) ]]; then color=color; fi
+
+# Keep stdin attached to the terminal; the report travels on fd 3.
+{
+  "$bin" fetch "${1:-4}" |
+    env -u INTERVALS_API_KEY "$bin" display "${COLUMNS:-100}" "$color" 3<&0 <&4 4<&-
+} 4<&0
