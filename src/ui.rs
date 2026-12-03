@@ -15,13 +15,23 @@ use crate::data::{Report, Totals};
 
 const TABLE: u16 = 85;
 pub(crate) const ACTUAL: Color = Color::LightCyan;
-const PLAN: Color = Color::LightBlue;
+pub(crate) const PLAN: Color = Color::LightBlue;
 pub(crate) const FATIGUE: Color = Color::LightMagenta;
 pub(crate) const MUTED: Color = Color::Indexed(250);
 pub(crate) const EDGE: Color = Color::Indexed(242);
-const EASY: Color = Color::LightGreen;
-const HARD: Color = Color::LightRed;
-const ORANGE: Color = Color::Indexed(208);
+pub(crate) const EASY: Color = Color::LightGreen;
+pub(crate) const HARD: Color = Color::LightRed;
+pub(crate) const ORANGE: Color = Color::Indexed(208);
+/// Pace and HR zones 1–7, cool to hot.
+pub(crate) const ZONES: [Color; 7] = [
+    Color::Indexed(73),
+    EASY,
+    Color::LightYellow,
+    ORANGE,
+    HARD,
+    FATIGUE,
+    Color::Indexed(165),
+];
 
 pub(crate) fn panel(title: &str) -> Block<'_> {
     Block::bordered()
@@ -410,13 +420,19 @@ fn volume_plot(
 }
 
 pub fn render(report: &Report, width: u16) -> Buffer {
-    dashboard(report, width, None).0
+    dashboard(report, width, None, false).0
 }
 
-pub fn dashboard(report: &Report, width: u16, day: Option<usize>) -> (Buffer, [Rect; 5]) {
+pub fn dashboard(
+    report: &Report,
+    width: u16,
+    day: Option<usize>,
+    cards: bool,
+) -> (Buffer, [Rect; 6]) {
     let weeks = report.weeks.len() as u16;
     let wide = width >= TABLE + 2 + (weeks * 3 + 5).max(41);
     let left = weeks * row_height(width) + if width < 48 { 10 } else { 7 };
+    let days = crate::days::height(report, if wide { TABLE } else { width }, cards);
     let charts_width = if wide { width - TABLE - 2 } else { width };
     let distance_height = volume_height(report, charts_width, true) + u16::from(day.is_some());
     let time_height = volume_height(report, charts_width, false) + u16::from(day.is_some());
@@ -425,7 +441,11 @@ pub fn dashboard(report: &Report, width: u16, day: Option<usize>) -> (Buffer, [R
         0,
         0,
         width,
-        1 + if wide { left.max(right) } else { left + right },
+        1 + if wide {
+            (left + days).max(right)
+        } else {
+            left + days + right
+        },
     );
     let mut buf = Buffer::empty(root);
     let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(root);
@@ -444,11 +464,16 @@ pub fn dashboard(report: &Report, width: u16, day: Option<usize>) -> (Buffer, [R
         (table, charts)
     } else {
         let [table, charts] =
-            Layout::vertical([Constraint::Length(left), Constraint::Min(0)]).areas(body);
+            Layout::vertical([Constraint::Length(left + days), Constraint::Min(0)]).areas(body);
         (table, charts)
     };
     let table = Rect {
         height: left,
+        ..table
+    };
+    let days = Rect {
+        y: table.bottom(),
+        height: days,
         ..table
     };
     let [distance, time, fitness, form] = Layout::vertical([
@@ -458,27 +483,38 @@ pub fn dashboard(report: &Report, width: u16, day: Option<usize>) -> (Buffer, [R
         Constraint::Length(17),
     ])
     .areas(charts);
-    let panels = [table, distance, time, fitness, form];
+    let panels = [table, days, distance, time, fitness, form];
     for (i, &area) in panels.iter().enumerate() {
-        draw_panel(report, i, area, &mut buf, day);
+        draw_panel(report, i, area, &mut buf, day, cards);
     }
     (buf, panels)
 }
 
-pub const PANEL_NAMES: [&str; 5] = [
+pub const DAYS: usize = 1;
+
+pub const PANEL_NAMES: [&str; 6] = [
     "Weekly overview",
+    "Days",
     "Distance",
     "Moving time",
     "Fitness & fatigue",
     "Form",
 ];
 
-fn draw_panel(report: &Report, panel: usize, area: Rect, buf: &mut Buffer, day: Option<usize>) {
+fn draw_panel(
+    report: &Report,
+    panel: usize,
+    area: Rect,
+    buf: &mut Buffer,
+    day: Option<usize>,
+    cards: bool,
+) {
     match panel {
         0 => overview(report, area, buf, day),
-        1 => volume(report, area, buf, "Distance · km", "km", |t| t.km, day),
-        2 => volume(report, area, buf, "Moving time · h", "h", |t| t.hours, day),
-        3 => crate::daily::render(report, area, buf, crate::daily::Metric::Load, day),
+        DAYS => crate::days::render(report, area, buf, day, cards),
+        2 => volume(report, area, buf, "Distance · km", "km", |t| t.km, day),
+        3 => volume(report, area, buf, "Moving time · h", "h", |t| t.hours, day),
+        4 => crate::daily::render(report, area, buf, crate::daily::Metric::Load, day),
         _ => crate::daily::render(report, area, buf, crate::daily::Metric::Form, day),
     }
 }
@@ -486,22 +522,23 @@ fn draw_panel(report: &Report, panel: usize, area: Rect, buf: &mut Buffer, day: 
 pub fn zoom(report: &Report, panel: usize, width: u16, height: u16, day: usize) -> Buffer {
     let minimum = match panel {
         0 => report.weeks.len() as u16 * row_height(width) + if width < 48 { 10 } else { 7 },
-        1 | 2 => volume_height(report, width, panel == 1) + 1,
-        3 => 14,
+        DAYS => crate::days::height(report, width, false),
+        2 | 3 => volume_height(report, width, panel == 2) + 1,
+        4 => 14,
         _ => 17,
     };
     let area = Rect::new(
         0,
         0,
         width,
-        if panel == 0 {
+        if panel <= DAYS {
             minimum
         } else {
             minimum.max(height)
         },
     );
     let mut buf = Buffer::empty(area);
-    draw_panel(report, panel, area, &mut buf, Some(day));
+    draw_panel(report, panel, area, &mut buf, Some(day), false);
     buf
 }
 
@@ -705,7 +742,7 @@ mod tests {
             projected: false,
         });
         for width in [32, 80, 140] {
-            let (buf, _) = dashboard(&report, width, Some(30));
+            let (buf, _) = dashboard(&report, width, Some(30), false);
             let view = text(&buf, false);
             for value in [
                 "▶11-30",

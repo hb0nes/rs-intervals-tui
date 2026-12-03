@@ -1,5 +1,7 @@
 mod daily;
 mod data;
+mod days;
+mod detail;
 mod interactive;
 mod ui;
 
