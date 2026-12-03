@@ -14,7 +14,7 @@ use crate::{
     data::{Report, Streams},
     detail::{self, Cursor, Load},
     settings::Settings,
-    ui::{self, ACTUAL, DAYS, PANEL_NAMES},
+    ui::{self, ACCENT, DAYS, PANEL_NAMES},
 };
 
 /// What the next dashboard draw scrolls into view.
@@ -34,6 +34,8 @@ struct View {
     settings: Settings,
     zoom: Option<Zoom>,
     detail: Option<Detail>,
+    /// Cards per row in the Days panel, from the last draw.
+    columns: usize,
 }
 
 struct Zoom {
@@ -97,24 +99,8 @@ impl View {
             other => other,
         };
         match code {
-            KeyCode::Char('j' | 'k') if self.focus == DAYS && self.zoom.is_none() => {
-                self.day = if code == KeyCode::Char('j') {
-                    (self.day + 1).min(report.days.len() - 1)
-                } else {
-                    self.day.saturating_sub(1)
-                };
-                self.reveal = Some(Reveal::Panel);
-            }
-            KeyCode::Char('j' | 'k') => {
-                self.step(code == KeyCode::Char('j'), true, report);
-                self.reveal = (self.focus == 0).then_some(Reveal::Week);
-            }
-            KeyCode::Char('h' | 'l') if self.zoom.is_some() => {
-                self.step(code == KeyCode::Char('l'), self.focus < 4, report)
-            }
-            KeyCode::Char('h' | 'l') | KeyCode::Tab | KeyCode::BackTab => {
-                let forward = !matches!(code, KeyCode::Char('h') | KeyCode::BackTab)
-                    && !key.modifiers.contains(KeyModifiers::SHIFT);
+            KeyCode::Tab | KeyCode::BackTab => {
+                let forward = code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
                 let first = if self.zoom.is_some() { DAYS + 1 } else { 0 };
                 let count = PANEL_NAMES.len() - first;
                 self.focus =
@@ -122,6 +108,11 @@ impl View {
                 if let Some(zoom) = &mut self.zoom {
                     zoom.top = 0;
                 }
+                self.reveal = Some(Reveal::Panel);
+            }
+            KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.navigate(c, report),
+            KeyCode::Enter if self.focus == 0 && self.zoom.is_none() => {
+                self.focus = DAYS;
                 self.reveal = Some(Reveal::Panel);
             }
             KeyCode::Enter if self.focus == DAYS && self.zoom.is_none() => {
@@ -214,6 +205,46 @@ impl View {
         if close {
             self.detail = None;
             self.reveal = Some(Reveal::Panel);
+        }
+    }
+
+    /// hjkl move through what the focused panel lays out: weeks down the overview, days in the
+    /// Days panel, weeks across the bar charts and days (H/L weeks) across the line charts.
+    fn navigate(&mut self, c: char, report: &Report) {
+        let weekly_chart = matches!(self.focus, 2 | 3);
+        if self.zoom.is_some() {
+            match c {
+                'h' | 'l' => self.step(c == 'l', weekly_chart, report),
+                'H' | 'L' => self.step(c == 'L', true, report),
+                _ => {}
+            }
+            return;
+        }
+        let weeks = report.weeks.len();
+        let week = self.day / 7;
+        let wrap =
+            |i: usize, forward: bool, len: usize| (i + if forward { 1 } else { len - 1 }) % len;
+        match (self.focus, c) {
+            (0, 'j' | 'k') => {
+                self.select_week(wrap(week, c == 'j', weeks), report);
+                self.reveal = Some(Reveal::Week);
+            }
+            (DAYS, _) => {
+                let cols = if self.settings.cards { self.columns } else { 1 };
+                self.day = week * 7 + crate::days::step(self.day % 7, c.to_ascii_lowercase(), cols);
+                self.reveal = Some(Reveal::Panel);
+            }
+            (2 | 3, 'h' | 'l' | 'H' | 'L') => {
+                let forward = c.eq_ignore_ascii_case(&'l');
+                self.select_week(wrap(week, forward, weeks), report);
+            }
+            (_, 'h' | 'l') if !weekly_chart && self.focus > DAYS => {
+                self.day = wrap(self.day, c == 'l', report.days.len());
+            }
+            (_, 'H' | 'L') if self.focus > DAYS => {
+                self.select_week(wrap(week, c == 'L', weeks), report);
+            }
+            _ => {}
         }
     }
 
@@ -336,19 +367,20 @@ impl View {
                 source,
                 zoom.top,
                 label,
-                " h/l pan · j/k weeks · Tab/⇧Tab panels · Ctrl-D/U scroll · q/Esc back",
+                " h/l pan · H/L weeks · Tab/⇧Tab panels · Ctrl-D/U scroll · q/Esc back",
             )
         } else {
             let (mut source, panels) = ui::dashboard(report, width, Some(self.day), &self.settings);
+            self.columns = crate::days::columns(panels[DAYS].width);
             let panel = panels[self.focus];
             for x in panel.x..panel.right() {
                 for y in [panel.y, panel.bottom() - 1] {
-                    source[(x, y)].set_style(Style::new().fg(ACTUAL).bold());
+                    source[(x, y)].set_style(Style::new().fg(ACCENT).bold());
                 }
             }
             for y in panel.y + 1..panel.bottom() - 1 {
                 for x in [panel.x, panel.right() - 1] {
-                    source[(x, y)].set_fg(ACTUAL);
+                    source[(x, y)].set_fg(ACCENT);
                 }
             }
             // Panels in the first row take the page to its top; others scroll just into view.
@@ -372,10 +404,19 @@ impl View {
             self.dashboard_top = self
                 .dashboard_top
                 .min(source.area.height.saturating_sub(height));
-            let help = if self.focus == DAYS {
-                " j/k days · Enter open day · Ctrl-O rows/cards · h/l or Tab/⇧Tab panels · Ctrl-D/U scroll · q quit"
-            } else {
-                " j/k weeks · h/l or Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · Enter zoom · q quit"
+            let help = match self.focus {
+                0 => {
+                    " j/k weeks · Enter days · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
+                }
+                DAYS => {
+                    " hjkl days · Enter open day · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
+                }
+                2 | 3 => {
+                    " h/l weeks · Enter zoom · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
+                }
+                _ => {
+                    " h/l days · H/L weeks · Enter zoom · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
+                }
             };
             (
                 source,
@@ -390,7 +431,7 @@ impl View {
                 frame.buffer_mut()[(x, y)] = source[(x, y + top)].clone();
             }
         }
-        let label = Span::styled(label, Style::new().fg(ACTUAL).bold());
+        let label = Span::styled(label, Style::new().fg(ACCENT).bold());
         let help = format!("{help} · Ctrl-G graphs: {}", self.settings.graph.name());
         let lines = if footer > 1 {
             vec![Line::from(label), Line::raw(help)]
@@ -483,44 +524,74 @@ mod tests {
     }
 
     #[test]
-    fn weeks_and_chart_focus_move_independently() {
+    fn keys_move_spatially_and_wrap() {
         let report = report();
         let mut view = View::new(&report, Settings::default());
-        view.press(char_key('j'), &report);
+        let today = report.today_index.unwrap();
+        let press = |view: &mut View, keys: &str| {
+            for c in keys.chars() {
+                view.press(char_key(c), &report);
+            }
+        };
+        press(&mut view, "j");
         assert_eq!(
             (view.day, view.focus),
             (35, 0),
             "other weeks land on Monday"
         );
-        view.press(char_key('k'), &report);
+        press(&mut view, "k");
+        assert_eq!(view.day, today, "this week lands on today");
+        press(&mut view, "kkkkk");
+        assert_eq!(view.day, 56, "weeks wrap from first to last");
+        press(&mut view, "jjjjjl");
         assert_eq!(
-            view.day,
-            report.today_index.unwrap(),
-            "this week lands on today"
+            (view.day, view.focus),
+            (today, 0),
+            "h/l no longer switch panels"
         );
-        view.press(char_key('l'), &report);
-        view.press(key(KeyCode::Tab), &report);
-        assert_eq!((view.day / 7, view.focus), (4, 2));
-        view.press(key(KeyCode::BackTab), &report);
-        view.press(char_key('h'), &report);
-        assert_eq!(view.focus, 0);
-        view.press(key(KeyCode::BackTab), &report);
-        assert_eq!(view.focus, 5);
-        view.press(key(KeyCode::Tab), &report);
-        assert_eq!(view.focus, 0);
+
+        view.press(key(KeyCode::Enter), &report);
+        assert_eq!(
+            (view.focus, view.day),
+            (DAYS, today),
+            "Enter opens the week's days"
+        );
+        press(&mut view, "jjjj");
+        assert_eq!(view.day, 28, "rows wrap from Sunday to Monday");
+        press(&mut view, "kh");
+        assert_eq!(view.day, 33);
+        press(&mut view, "ll");
+        assert_eq!(view.day, 28);
+        view.settings.cards = true;
+        view.columns = 4;
+        let mut seen = Vec::new();
+        for c in "jjkl".chars() {
+            press(&mut view, &c.to_string());
+            seen.push(view.day);
+        }
+        assert_eq!(
+            seen,
+            [32, 28, 32, 33],
+            "cards move by rows and wrap in a column"
+        );
 
         view.press(key(KeyCode::Tab), &report);
+        press(&mut view, "h");
+        assert_eq!((view.focus, view.day), (2, 21), "bar charts step weeks");
         view.press(key(KeyCode::Tab), &report);
+        view.press(key(KeyCode::Tab), &report);
+        press(&mut view, "l");
+        assert_eq!((view.focus, view.day), (4, 22), "line charts step days");
+        press(&mut view, "L");
+        assert_eq!(view.day, today);
+
         view.press(key(KeyCode::Enter), &report);
-        view.press(key(KeyCode::BackTab), &report);
         let day = view.day;
-        assert_eq!(view.focus, 5);
-        view.press(char_key('l'), &report);
+        press(&mut view, "l");
         assert_eq!(view.day, day + 1);
-        for _ in 0..10 {
-            view.press(char_key('j'), &report);
-        }
+        press(&mut view, "LLLLLLLLLL");
         assert_eq!((view.day / 7, view.zoom.as_ref().unwrap().start), (8, 4));
+        view.press(key(KeyCode::Tab), &report);
         view.press(key(KeyCode::Tab), &report);
         assert_eq!(view.focus, 2, "zoom skips the days panel");
         assert!(view.press(char_key('q'), &report));
@@ -563,9 +634,9 @@ mod tests {
                 .unwrap();
         };
         let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        for (to, focus) in [(char_key('h'), 0), (char_key('l'), 2)] {
+        for (to, focus) in [(key(KeyCode::BackTab), 0), (key(KeyCode::Tab), 2)] {
             let mut view = View::new(&report, Settings::default());
-            view.press(char_key('l'), &report);
+            view.press(key(KeyCode::Tab), &report);
             for _ in 0..3 {
                 view.press(down, &report);
             }
@@ -587,7 +658,7 @@ mod tests {
         let mut view = View::new(&report, Settings::default());
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let mut streams = HashMap::new();
-        view.press(char_key('l'), &report);
+        view.press(key(KeyCode::Tab), &report);
         assert_eq!(view.focus, DAYS);
         view.press(char_key('k'), &report);
         assert_eq!(view.day, 2);
