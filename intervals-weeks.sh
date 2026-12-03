@@ -23,8 +23,9 @@ done
 color=plain
 if [[ -z "${NO_COLOR:-}" && ( -n "${FORCE_COLOR:-}" || ( -t 1 && "${TERM:-}" != dumb ) ) ]]; then color=color; fi
 
-# Keep stdin attached to the terminal; the report travels on fd 3.
+# Keep stdin attached to the terminal; the report travels on fd 3. The display keeps the
+# key so opening a day can fetch that run's streams.
 {
   "$bin" fetch "${1:-4}" |
-    env -u INTERVALS_API_KEY "$bin" display "${COLUMNS:-100}" "$color" 3<&0 <&4 4<&-
+    "$bin" display "${COLUMNS:-100}" "$color" 3<&0 <&4 4<&-
 } 4<&0

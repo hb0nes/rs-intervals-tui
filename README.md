@@ -1,13 +1,23 @@
 # Intervals.icu TUI
 
-Weekly running dashboard: actual vs. planned load, distance, moving time, and easy/hard minutes, plus daily fitness, fatigue, and Form.
+Weekly running dashboard: actual vs. planned load, distance, moving time, and easy/hard minutes, plus daily fitness, fatigue, and Form. A Days panel lays out the selected week's planned workouts against the runs you did, and any day opens into its run: pace and heart rate over time, measured ranges, and per-lap statistics.
 
 Requires Rust, Bash, and curl on macOS or Linux. Supply your Intervals.icu API key through the `INTERVALS_API_KEY` environment variable, then run `./intervals-weeks.sh`. The default window is four weeks on either side of today; pass `2` for two on either side.
 
-- `j` / `k`: select a week and update all charts.
+- `j` / `k`: select a week (its Monday, or today in the current week); the charts light that week and dim the rest. On the Days panel, select a day.
 - `h` / `l` or `Tab` / `Shift-Tab`: cycle panels.
+- `Ctrl-O`: switch the Days panel between rows and cards.
+- `Ctrl-G`: draw line charts as braille dots, solid blocks or box-drawing lines.
 - `Ctrl-D` / `Ctrl-U`: scroll half a page.
-- `Enter`: zoom the selected chart; `h` / `l` inspects and pans.
-- `q`: return from zoom, or quit from the dashboard.
+- `Enter`: open the selected day from the Days panel, or zoom the selected chart; in a zoom, `h` / `l` inspects and pans.
+- `q`: go back, or quit from the dashboard.
 
-Easy is Z1–Z2; hard is Z3 and above. The easy/hard target is 75%/25% of zoned minutes. Form is fitness minus fatigue; `~` marks projections.
+In a day:
+
+- `h` / `l`: move the cursor through the run; `H` / `L` jump ten steps; `0` / `$` go to the start or end.
+- `Space`: mark a point, then mark another to measure time, distance, pace, and average and maximum heart rate between them.
+- `j` / `k`: step through laps; each lap's range is highlighted and measured.
+- `Tab`: switch between sessions on days with more than one.
+- `Esc`: clear the range, or go back when there is none.
+
+Easy is Z1–Z2; hard is Z3 and above. The easy/hard target is 75%/25% of zoned minutes. Form is fitness minus fatigue; `~` marks projections. Zone profiles and graph colours follow your Intervals.icu pace and heart-rate zones, from teal (Z1) through green, yellow, orange and red. Each lap or step keeps at least one column in a profile, so short recoveries still separate the reps. Laps are the intervals Intervals.icu detects, which follow the reps of a structured workout. The display process keeps the API key so it can fetch a run's streams when you open its day. The Days layout and graph style are saved to `~/.config/intervals-weeks/settings.json` (or under `$XDG_CONFIG_HOME`).

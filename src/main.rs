@@ -1,6 +1,10 @@
 mod daily;
 mod data;
+mod days;
+mod detail;
+mod graph;
 mod interactive;
+mod settings;
 mod ui;
 
 use std::{
@@ -32,8 +36,12 @@ fn main() -> Result<()> {
             );
             if io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb") {
                 interactive::run(&report, color)?;
-            } else if let Err(err) = ui::print(&report, width.clamp(30, 240), color)
-                && err.kind() != io::ErrorKind::BrokenPipe
+            } else if let Err(err) = ui::print(
+                &report,
+                width.clamp(30, 240),
+                color,
+                &settings::Settings::load(),
+            ) && err.kind() != io::ErrorKind::BrokenPipe
             {
                 return Err(err.into());
             }
