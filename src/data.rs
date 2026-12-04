@@ -493,19 +493,6 @@ impl Report {
             let Some(i) = day_index(day).filter(|_| day <= today) else {
                 continue;
             };
-            let zones = if act.use_gap_zone_times.unwrap_or(false) {
-                act.gap_zone_times.as_ref().or(act.pace_zone_times.as_ref())
-            } else {
-                act.pace_zone_times.as_ref()
-            };
-            self.weeks[i / 7].actual.add(
-                act,
-                zones
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(i, &s)| (i < 2, s)),
-            );
             let laps: Vec<_> = laps
                 .remove(&act.id())
                 .unwrap_or_default()
@@ -538,6 +525,20 @@ impl Report {
                     .map(|(lap, secs)| (*secs, lap.zone.unwrap_or(0)))
                     .collect()
             };
+            // Each lap counts by its average zone, as the plan counts each step. Per-second
+            // zone times would count every surge past the Z2 bound; they are only the fallback.
+            let totals = &mut self.weeks[i / 7].actual;
+            if profile.iter().all(|&(_, zone)| zone > 0) {
+                totals.add(act, profile.iter().map(|&(secs, zone)| (zone <= 2, secs)));
+            } else {
+                let zones = if act.use_gap_zone_times.unwrap_or(false) {
+                    act.gap_zone_times.as_ref().or(act.pace_zone_times.as_ref())
+                } else {
+                    act.pace_zone_times.as_ref()
+                };
+                let seconds = zones.into_iter().flatten().enumerate();
+                totals.add(act, seconds.map(|(zone, &s)| (zone < 2, s)));
+            }
             paired.push((i, self.calendar[i].runs.len(), act.paired_event_id));
             self.calendar[i].runs.push(Run {
                 session: act.session(profile),
@@ -862,7 +863,8 @@ pub(crate) mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
         let run = json!({"id":"i217772515", "start_date_local":"2026-12-03T12:40:11", "type":"Run", "name":"Sub-T 4x5m",
             "moving_time":2729, "distance":7181.6, "icu_training_load":54, "average_heartrate":147, "average_speed":2.631,
-            "average_cadence":80, "compliance":114.9, "paired_event_id":163047593});
+            "average_cadence":80, "compliance":114.9, "paired_event_id":163047593,
+            "use_gap_zone_times":true, "gap_zone_times":[400,200,450]});
         let unpaired = json!({"id":"i1", "start_date_local":"2026-12-01T08:00:00", "type":"Run", "moving_time":1800, "distance":5000});
         let plan = json!({"id":1, "start_date_local":"2026-12-01T00:00:00", "type":"Run", "name":"Easy 40m", "moving_time":2400});
         let laps = json!([{"id":"i217772515","icu_intervals":[
@@ -887,6 +889,12 @@ pub(crate) mod tests {
         assert_eq!((r.cadence, r.laps.len()), (Some(160.0), 3));
         assert_eq!(r.session.profile, [(661.0, 2), (299.0, 3), (90.0, 1)]);
         assert!(!r.laps[2].work);
+        let week = &report.weeks[0].actual;
+        assert_eq!(
+            (week.easy * 60.0, week.hard * 60.0),
+            (751.0, 299.0),
+            "laps count by their zone, not the per-second zone times"
+        );
         let p = &day.plans[0];
         assert!(p.done);
         let labels: Vec<_> = p
