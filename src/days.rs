@@ -59,41 +59,43 @@ pub(crate) fn profile(buf: &mut Buffer, area: Rect, segments: &[(f64, u8)]) {
     }
 }
 
-/// One zone per column. Runs of one zone merge, then each run gets its share of the width but
-/// never less than a column; when runs outnumber columns, each column takes its dominant zone.
-fn spread(segments: &[(f64, u8)], width: u16) -> Vec<u8> {
+/// Adjacent runs of one zone become one.
+fn coalesce(segments: impl IntoIterator<Item = (f64, u8)>) -> Vec<(f64, u8)> {
     let mut runs: Vec<(f64, u8)> = Vec::new();
-    for &(secs, zone) in segments.iter().filter(|s| s.0 > 0.0) {
+    for (secs, zone) in segments {
         match runs.last_mut() {
             Some(last) if last.1 == zone => last.0 += secs,
             _ => runs.push((secs, zone)),
         }
     }
-    let total: f64 = runs.iter().map(|r| r.0).sum();
+    runs
+}
+
+/// One zone per column. Runs of one zone merge, then each run gets its share of the width but
+/// never less than a column. When runs outnumber columns, the run that stands out least (its
+/// time times the squared zone gap to a neighbour) folds into that neighbour, so a short walk
+/// between reps outlasts a warm-up wobble.
+fn spread(segments: &[(f64, u8)], width: u16) -> Vec<u8> {
+    let mut runs = coalesce(segments.iter().copied().filter(|s| s.0 > 0.0));
     let width = usize::from(width);
     if runs.is_empty() || width == 0 {
         return Vec::new();
     }
-    if runs.len() > width {
-        return (0..width)
-            .map(|x| {
-                let (a, b) = (
-                    total * x as f64 / width as f64,
-                    total * (x + 1) as f64 / width as f64,
-                );
-                let mut t = 0.0;
-                let mut best = (0.0, 0);
-                for &(secs, zone) in &runs {
-                    let overlap = (b.min(t + secs) - a.max(t)).max(0.0);
-                    if overlap > best.0 {
-                        best = (overlap, zone);
-                    }
-                    t += secs;
-                }
-                best.1
-            })
-            .collect();
+    while runs.len() > width {
+        let cost = |(i, j): (usize, usize)| {
+            let gap = f64::from(runs[i].1.abs_diff(runs[j].1));
+            runs[i].0 * gap * gap
+        };
+        let (i, j) = (0..runs.len())
+            .flat_map(|i| [i.wrapping_sub(1), i + 1].map(|j| (i, j)))
+            .filter(|&(_, j)| j < runs.len())
+            .min_by(|&a, &b| cost(a).total_cmp(&cost(b)))
+            .expect("two runs or more");
+        runs[j].0 += runs[i].0;
+        runs.remove(i);
+        runs = coalesce(runs);
     }
+    let total: f64 = runs.iter().map(|r| r.0).sum();
     // Rounding error goes to the longest runs, where a column more or less shows least,
     // so equal reps stay equal.
     let target: Vec<f64> = runs.iter().map(|r| r.0 / total * width as f64).collect();
@@ -938,11 +940,31 @@ mod tests {
         assert_eq!(columns.len(), 17);
         let digits: String = columns.iter().map(u8::to_string).collect();
         assert_eq!(digits, "22233144144144122");
-        assert_eq!(
-            spread(&laps, 6).len(),
-            6,
-            "too narrow: dominant zone per column"
-        );
+        assert_eq!(spread(&laps, 6).len(), 6);
         assert_eq!(spread(&[(60.0, 2), (60.0, 2)], 3), [2, 2, 2]);
+    }
+
+    #[test]
+    fn narrow_profile_folds_wobbles_before_walks() {
+        // 11-26: 13 detected laps, including an 8 s start and a 52 s standstill at the end.
+        let laps = [
+            (8.0, 1),
+            (545.0, 2),
+            (125.0, 3),
+            (285.0, 4),
+            (94.0, 1),
+            (303.0, 4),
+            (27.0, 1),
+            (299.0, 5),
+            (50.0, 1),
+            (342.0, 4),
+            (62.0, 1),
+            (396.0, 2),
+            (52.0, 1),
+        ];
+        let digits = |width| -> String { spread(&laps, width).iter().map(u8::to_string).collect() };
+        assert_eq!(digits(11), "23414151412");
+        assert_eq!(digits(12), "234141514121");
+        assert_eq!(digits(7), "2414142", "walks are the last to go");
     }
 }
