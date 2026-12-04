@@ -12,6 +12,9 @@ fi
 : "${INTERVALS_API_KEY:?Set INTERVALS_API_KEY to your Intervals.icu API key}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Offline or diverged: warn and run the local copy.
+GIT_SSH_COMMAND='ssh -o ConnectTimeout=5' git -C "$SCRIPT_DIR" pull --ff-only --quiet ||
+  printf 'intervals: git pull failed, running local version\n' >&2
 bin="$SCRIPT_DIR/target/debug/intervals-weeks"
 for source in "$SCRIPT_DIR"/{Cargo.toml,Cargo.lock,src/*.rs}; do
   if [[ ! -x "$bin" || "$source" -nt "$bin" ]]; then
