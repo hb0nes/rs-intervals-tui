@@ -1,5 +1,7 @@
 use std::{collections::HashMap, io, sync::mpsc, thread, time::Duration};
 
+use chrono::Local;
+
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -24,6 +26,16 @@ enum Reveal {
     Week,
 }
 
+/// Refetching the whole report in the background.
+#[derive(Default, PartialEq)]
+enum Refresh {
+    #[default]
+    Idle,
+    Requested,
+    Running,
+    Failed(String),
+}
+
 #[derive(Default)]
 struct View {
     focus: usize,
@@ -36,6 +48,7 @@ struct View {
     detail: Option<Detail>,
     /// Cards per row in the Days panel, from the last draw.
     columns: usize,
+    refresh: Refresh,
 }
 
 struct Zoom {
@@ -85,6 +98,12 @@ impl View {
                     self.reveal = Some(Reveal::Panel);
                 }
                 _ => {}
+            }
+            return true;
+        }
+        if matches!(key.code, KeyCode::Char('r' | 'R')) {
+            if self.refresh != Refresh::Running {
+                self.refresh = Refresh::Requested;
             }
             return true;
         }
@@ -282,6 +301,26 @@ impl View {
             .unwrap_or(week * 7);
     }
 
+    /// Keeps the view on the same dates when a refreshed report starts `shift` days later,
+    /// as it does once a new week begins.
+    fn rebase(&mut self, shift: i64, report: &Report) {
+        let days = report.days.len();
+        let moved = |day: usize| {
+            usize::try_from(day as i64 - shift)
+                .ok()
+                .filter(|&d| d < days)
+        };
+        self.day = moved(self.day).or(report.today_index).unwrap_or(0);
+        self.detail = self.detail.take().and_then(|mut detail| {
+            detail.day = moved(detail.day)?;
+            Some(detail)
+        });
+        if let Some(zoom) = &mut self.zoom {
+            let start = zoom.start as i64 - shift / 7;
+            zoom.start = start.clamp(0, (report.weeks.len() - zoom.len) as i64) as usize;
+        }
+    }
+
     /// Activities whose streams should be on hand: the open day, or the day picked in the Days panel.
     fn wanted(&self, report: &Report) -> Vec<String> {
         let day = match &self.detail {
@@ -433,8 +472,13 @@ impl View {
             }
         }
         let label = Span::styled(label, Style::new().fg(ACCENT).bold());
+        let refresh = match &self.refresh {
+            Refresh::Idle => "R refresh".to_string(),
+            Refresh::Requested | Refresh::Running => "R refreshing…".to_string(),
+            Refresh::Failed(err) => format!("R refresh failed: {err}"),
+        };
         let help = format!(
-            "{help} · Ctrl-G graphs: {} · Ctrl-T theme: {}",
+            "{help} · {refresh} · Ctrl-G graphs: {} · Ctrl-T theme: {}",
             self.settings.graph.name(),
             self.settings.theme.name()
         );
@@ -458,15 +502,38 @@ impl View {
     }
 }
 
-pub fn run(report: &Report, color: bool) -> io::Result<()> {
+pub fn run(mut report: Report, color: bool) -> io::Result<()> {
     let result = (|| {
         let mut terminal = ratatui::try_init()?;
-        let mut view = View::new(report, Settings::load());
+        let mut view = View::new(&report, Settings::load());
         let mut streams: HashMap<String, Load> = HashMap::new();
         let (sender, receiver) = mpsc::channel();
+        let (refreshed_tx, refreshed) = mpsc::channel();
         let mut dirty = true;
         loop {
-            for id in view.wanted(report) {
+            if view.refresh == Refresh::Requested {
+                view.refresh = Refresh::Running;
+                let weeks = report.weeks.len() / 2;
+                let sender = refreshed_tx.clone();
+                thread::spawn(move || {
+                    let result = Report::load(Local::now().date_naive(), weeks);
+                    let _ = sender.send(result.map_err(|err| format!("{err:#}")));
+                });
+            }
+            if let Ok(result) = refreshed.try_recv() {
+                match result {
+                    Ok(fresh) => {
+                        let shift = (fresh.weeks[0].start - report.weeks[0].start).num_days();
+                        report = fresh;
+                        view.rebase(shift, &report);
+                        streams.clear();
+                        view.refresh = Refresh::Idle;
+                    }
+                    Err(err) => view.refresh = Refresh::Failed(err),
+                }
+                dirty = true;
+            }
+            for id in view.wanted(&report) {
                 if !streams.contains_key(&id) {
                     streams.insert(id.clone(), Load::Pending);
                     let sender = sender.clone();
@@ -481,7 +548,7 @@ pub fn run(report: &Report, color: bool) -> io::Result<()> {
                 dirty = true;
             }
             if dirty {
-                terminal.draw(|frame| view.draw(frame, report, &streams, color))?;
+                terminal.draw(|frame| view.draw(frame, &report, &streams, color))?;
                 dirty = false;
             }
             if !event::poll(Duration::from_millis(100))? {
@@ -491,7 +558,7 @@ pub fn run(report: &Report, color: bool) -> io::Result<()> {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let opening = view.detail.is_none();
                     let before = view.settings;
-                    if !view.press(key, report) {
+                    if !view.press(key, &report) {
                         break;
                     }
                     if view.settings != before {
@@ -527,6 +594,34 @@ mod tests {
     }
     fn report() -> Report {
         Report::empty(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(), 4)
+    }
+
+    #[test]
+    fn refresh_runs_once_at_a_time_and_keeps_the_selected_date() {
+        let report = report();
+        let mut view = View::new(&report, Settings::default());
+        view.focus = DAYS;
+        view.press(key(KeyCode::Enter), &report);
+        assert!(view.press(char_key('R'), &report));
+        assert!(view.refresh == Refresh::Requested);
+        view.refresh = Refresh::Running;
+        view.press(char_key('r'), &report);
+        assert!(
+            view.refresh == Refresh::Running,
+            "no second fetch while one runs"
+        );
+        assert!(view.detail.is_some(), "R works inside an open day");
+        let day = view.day;
+        view.rebase(7, &report);
+        assert_eq!(
+            view.day,
+            day - 7,
+            "a week later the same date sits a week earlier"
+        );
+        assert_eq!(view.detail.as_ref().map(|d| d.day), Some(day - 7));
+        view.rebase(7 * 20, &report);
+        assert_eq!(view.day, report.today_index.unwrap());
+        assert!(view.detail.is_none(), "a day that left the window closes");
     }
 
     #[test]

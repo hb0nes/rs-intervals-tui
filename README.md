@@ -9,6 +9,7 @@ Requires Rust, Bash, and curl on macOS or Linux. Supply your Intervals.icu API k
 - `Ctrl-O`: switch the Days panel between rows and cards.
 - `Ctrl-G`: draw line charts as braille dots, solid blocks or box-drawing lines.
 - `Ctrl-T`: cycle colour themes: classic (your terminal's palette), midnight, ember, forest, neon, and the pastels sorbet, lavender and mint.
+- `R`: refetch everything from Intervals.icu without leaving; the footer shows progress, and the selected day stays selected.
 - `Ctrl-D` / `Ctrl-U`: scroll half a page.
 - `Enter`: on the overview, jump to the week's days; on the Days panel, open the selected day; on a chart, zoom it. In a zoom, `h` / `l` inspects and pans.
 - `q`: go back, or quit from the dashboard.

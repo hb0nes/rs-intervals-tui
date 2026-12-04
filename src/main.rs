@@ -36,7 +36,7 @@ fn main() -> Result<()> {
                 "Invalid report date range"
             );
             if io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb") {
-                interactive::run(&report, color)?;
+                interactive::run(report, color)?;
             } else if let Err(err) = ui::print(
                 &report,
                 width.clamp(30, 240),
