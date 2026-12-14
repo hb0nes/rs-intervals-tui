@@ -144,7 +144,7 @@ impl Api {
             };
             let same = theirs
                 .as_ref()
-                .is_some_and(|t| t.updated == base.updated && t.paired == base.paired);
+                .is_some_and(|t| !t.paired && t.updated == base.updated && t.paired == base.paired);
             // Deleted here and gone there is no conflict: sending it deletes nothing.
             let gone = theirs.is_none() && changes[&base.key].now.is_none();
             if !same && !gone {
@@ -201,6 +201,27 @@ impl Api {
         zones.plan_event(&mut self.get(&path)?).map(Some)
     }
 
+    pub fn send_checked(
+        &self,
+        changes: &Changes,
+        zones: &Zones,
+        progress: impl FnMut(usize),
+    ) -> Outcome {
+        let checked = self.conflicts(changes, zones).and_then(|c| {
+            ensure!(
+                c.is_empty(),
+                "Calendar changed during review · review again"
+            );
+            Ok(())
+        });
+        match checked {
+            Ok(()) => self.send(changes, zones, progress),
+            Err(e) => Outcome {
+                sent: vec![],
+                error: Some(e.to_string()),
+            },
+        }
+    }
     /// Creates, then updates, then deletes, so a failure never loses a workout whose
     /// replacement is not there yet. Reports how many are done as it goes.
     pub fn send(
@@ -211,6 +232,12 @@ impl Api {
     ) -> Outcome {
         let mut sent = Vec::new();
         let result = (|| -> Result<()> {
+            ensure!(
+                !changes
+                    .values()
+                    .any(|c| c.base.iter().chain(&c.now).any(|e| e.paired)),
+                "Completed workouts are locked"
+            );
             let new: Vec<_> = changes
                 .iter()
                 .filter_map(|(key, c)| Some((key, c, c.now.as_ref()?)))
@@ -229,6 +256,10 @@ impl Api {
                         .iter()
                         .find(|(k, ..)| Some(**k) == key)
                         .context("Intervals.icu created a workout under another id")?;
+                    ensure!(
+                        !sent.iter().any(|(k, _)| k == *key),
+                        "Duplicate confirmation"
+                    );
                     let base = change.base.clone();
                     sent.push((
                         **key,
@@ -238,6 +269,12 @@ impl Api {
                         },
                     ));
                 }
+                ensure!(
+                    sent.len() == new.len(),
+                    "Only {} of {} creations confirmed",
+                    sent.len(),
+                    new.len()
+                );
                 progress(sent.len());
             }
             for (key, change) in changes {
@@ -246,7 +283,9 @@ impl Api {
                     let body = update(base, now);
                     let mut event: Workout =
                         self.json("PUT", &format!("athlete/0/events/{id}"), Some(&body))?;
-                    let now = Some(zones.plan_event(&mut event)?);
+                    let event = zones.plan_event(&mut event)?;
+                    ensure!(event.key == *key, "Wrong workout confirmed");
+                    let now = Some(event);
                     sent.push((
                         *key,
                         Change {
@@ -263,8 +302,12 @@ impl Api {
                     PlanKey::Sent(id) => Some(json!({"id": id})),
                     PlanKey::New(_) => None,
                 });
-                let _: Value =
+                let reply: Value =
                     self.json("PUT", "athlete/0/events/bulk-delete", Some(&ids.collect()))?;
+                ensure!(
+                    reply["eventsDeleted"].as_u64() == Some(gone.len() as u64),
+                    "Deletion count unconfirmed · refresh before retrying"
+                );
                 sent.extend(gone.into_iter().map(|(key, c)| (*key, c.clone())));
                 progress(sent.len());
             }
@@ -556,5 +599,18 @@ pub(crate) mod tests {
             "both gone, but one was to be deleted anyway"
         );
         assert!(found[&PlanKey::Sent(2)].is_none());
+    }
+    #[test]
+    fn audit_missing() {
+        let (api, _) = stub(|_, _| (200, json!([])));
+        let (mut c, _) = changes();
+        c.retain(|k, _| matches!(k, PlanKey::New(_)));
+        let out = api.send(&c, &Zones::default(), |_| {});
+        assert!(
+            out.error.is_some(),
+            "{} creations requested, {} confirmed, no error",
+            c.len(),
+            out.sent.len()
+        );
     }
 }

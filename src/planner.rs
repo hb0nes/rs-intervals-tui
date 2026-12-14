@@ -97,6 +97,7 @@ pub enum Repeat {
 pub const PAST: &str = "Past the loaded weeks · start with a higher week count";
 
 pub struct Review {
+    pub id: Uuid,
     at: usize,
     check: Check,
     conflicts: Conflicts,
@@ -114,7 +115,7 @@ enum Check {
 
 /// Work for a background thread.
 pub enum Job {
-    Check(Changes),
+    Check(Uuid, Changes),
     Send(Changes),
     Save(Box<Saving>),
 }
@@ -233,8 +234,8 @@ impl View {
         match &mut self.mode {
             Mode::Normal => {}
             Mode::Quit => match key.code {
-                KeyCode::Char('d') => return false,
-                _ if stop => return false,
+                KeyCode::Char('d') if !control => return false,
+                _ if stop => self.mode = Mode::Normal,
                 KeyCode::Char('w') => self.review(true),
                 KeyCode::Esc => self.mode = Mode::Normal,
                 _ => {}
@@ -688,14 +689,16 @@ impl View {
             self.notice = Some("Nothing to send".into());
             return;
         }
+        let id = Uuid::new_v4();
         self.mode = Mode::Review(Review {
+            id,
             at: 0,
             check: Check::Waiting,
             conflicts: Conflicts::new(),
             sending: None,
             leave,
         });
-        self.job = Some(Job::Check(self.draft.changes.clone()));
+        self.job = Some(Job::Check(id, self.draft.changes.clone()));
     }
 
     fn press_review(&mut self, key: KeyEvent, stop: bool) {
@@ -712,6 +715,17 @@ impl View {
             KeyCode::Char('k') | KeyCode::Up => review.at = review.at.saturating_sub(1),
             KeyCode::Char(c @ ('o' | 't')) => {
                 let key = rows.get(review.at).and_then(|r| r.0);
+                if c == 'o'
+                    && key.is_some_and(|k| {
+                        review
+                            .conflicts
+                            .get(&k)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|e| e.paired)
+                    })
+                {
+                    return;
+                }
                 let Some((key, theirs)) = key.and_then(|k| review.conflicts.remove_entry(&k))
                 else {
                     return;
@@ -746,6 +760,11 @@ impl View {
     }
 
     /// Takes in which of the draft's workouts changed on the website too.
+    pub fn checked_for(&mut self, id: Uuid, result: Result<Conflicts, String>) {
+        if matches!(&self.mode,Mode::Review(r) if r.id==id && matches!(r.check,Check::Waiting)) {
+            self.checked(result);
+        }
+    }
     pub fn checked(&mut self, result: Result<Conflicts, String>) {
         let Mode::Review(review) = &mut self.mode else {
             return;
@@ -787,7 +806,11 @@ impl View {
             self.redraft();
             self.refresh = Refresh::Requested;
         }
-        let mut notice = match sent.outcome.error {
+        let error = sent.outcome.error.or_else(|| {
+            (!self.draft.changes.is_empty() || done.len() != total)
+                .then(|| "Missing confirmation from Intervals.icu".into())
+        });
+        let mut notice = match error {
             None if leave && sent.journal.is_none() => return false,
             None => format!(
                 "Sent {} · :revert undoes {}",
@@ -813,6 +836,16 @@ impl View {
         let mut edits: Vec<Edit> = Vec::new();
         let mut days = Vec::new();
         for change in entry.changes {
+            if change.now.as_ref().is_some_and(|e| {
+                self.base
+                    .calendar
+                    .iter()
+                    .flat_map(|d| &d.plans)
+                    .any(|p| p.key == e.key && p.locked)
+            }) {
+                self.notice = Some("Already run, left locked".into());
+                continue;
+            }
             days.extend(change.shown().map(PlanEvent::day));
             edits.push(match (change.base, &change.now) {
                 (Some(base), Some(now)) => {
@@ -1058,6 +1091,12 @@ impl View {
     fn draw_review(&self, review: &Review, buf: &mut Buffer, area: Rect) {
         let changes = &self.draft.changes;
         let list = sheet::review(&self.base, &self.report, changes, &review.conflicts);
+        let list_locked = list
+            .get(review.at)
+            .and_then(|r| r.0)
+            .and_then(|k| review.conflicts.get(&k))
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.paired);
         let mut rows: Vec<Row> = list.into_iter().map(|r| r.1).collect();
         let keys = match (&review.check, review.sending) {
             (_, Some((done, total))) => {
@@ -1072,7 +1111,11 @@ impl View {
             _ if !review.conflicts.is_empty() => {
                 rows.push(Row::default());
                 rows.push(sheet::warning("Changed on Intervals.icu too", HARD));
-                "o keep yours · t take theirs · j/k move · Esc back".into()
+                if list_locked {
+                    "Completed · t keep server version · Esc back".into()
+                } else {
+                    "o keep yours · t take theirs · j/k move · Esc back".into()
+                }
             }
             _ if review.leave => "Enter send and quit · j/k scroll · Esc back".into(),
             _ => "Enter send · j/k scroll · Esc back".into(),

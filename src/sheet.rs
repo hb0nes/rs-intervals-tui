@@ -228,6 +228,7 @@ fn change_row(change: &Change, conflict: Option<Option<&PlanEvent>>) -> Row {
     };
     left[0] = Span::styled("! ", Style::new().fg(HARD).bold());
     let there = match theirs {
+        Some(e) if e.paired => format!("Completed · {} {}", day(e), e.name),
         Some(e) => format!("there: {} {} {}", day(e), e.name, size(e).0),
         None => "deleted there".into(),
     };

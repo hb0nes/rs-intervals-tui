@@ -163,9 +163,29 @@ impl Palette {
     }
 
     fn matches(&self) -> Vec<&'static Operation> {
+        let text = self.input.value().trim();
+        let exact = match text {
+            "w" => Some(Action::Send),
+            "wq" | "x" => Some(Action::SendQuit),
+            "q" => Some(Action::Quit),
+            "q!" => Some(Action::QuitNow),
+            _ => None,
+        };
+        if let Some(action) = exact {
+            return self
+                .list
+                .iter()
+                .copied()
+                .filter(|o| o.action == action)
+                .collect();
+        }
         let names = self.list.iter().map(|o| o.name.to_string());
         let found = find(self.input.value(), names);
-        found.into_iter().map(|i| self.list[i]).collect()
+        found
+            .into_iter()
+            .map(|i| self.list[i])
+            .filter(|op| op.action != Action::QuitNow)
+            .collect()
     }
 
     pub fn press(&mut self, key: KeyEvent) -> Pressed {
@@ -191,13 +211,6 @@ impl Palette {
 
     fn enter(&self, matches: &[&'static Operation]) -> Pressed {
         let text = self.input.value().trim();
-        match text {
-            "w" => return Pressed::Run(Action::Send),
-            "wq" | "x" => return Pressed::Run(Action::SendQuit),
-            "q" => return Pressed::Run(Action::Quit),
-            "q!" => return Pressed::Run(Action::QuitNow),
-            _ => {}
-        }
         match self.at.and_then(|at| matches.get(at)) {
             Some(operation) => Pressed::Run(operation.action),
             None if text.is_empty() => Pressed::Close,
@@ -277,6 +290,7 @@ mod tests {
             assert_eq!(run(true, true, keys), Ok(action), "{keys}");
         }
         assert_eq!(run(true, true, "\n"), Err("closed".into()));
+        assert!(run(true, true, "qw\n").is_err());
         assert_eq!(run(true, true, "zzz\n"), Err("zzz".into()));
         assert_eq!(run(false, true, "rename\n"), Err("rename".into()));
         assert_eq!(run(false, false, "\t\n"), Ok(Action::Send));

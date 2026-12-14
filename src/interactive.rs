@@ -638,7 +638,7 @@ fn wrapped(text: &str, width: u16) -> u16 {
 enum Message {
     Refreshed(Result<Report, String>),
     Streams(String, Result<Streams, String>),
-    Checked(Result<Conflicts, String>),
+    Checked(uuid::Uuid, Result<Conflicts, String>),
     Progress(usize),
     Sent(Sent),
     Library(Result<Vec<Folder>, String>),
@@ -647,7 +647,7 @@ enum Message {
 
 /// Starts the work the view asked for.
 fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
-    if view.refresh == Refresh::Requested {
+    if view.refresh == Refresh::Requested && matches!(view.mode, Mode::Normal) {
         view.refresh = Refresh::Running;
         let weeks = view.report.weeks.len() / 2;
         let (api, sender) = (api.clone(), sender.clone());
@@ -670,15 +670,15 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
     let (api, sender) = (api.clone(), sender.clone());
     thread::spawn(move || {
         let message = match job {
-            Job::Check(changes) => {
+            Job::Check(id, changes) => {
                 let result = api.conflicts(&changes, &zones);
-                Message::Checked(result.map_err(|err| format!("{err:#}")))
+                Message::Checked(id, result.map_err(|err| format!("{err:#}")))
             }
             Job::Save(saving) => {
                 Message::Saved(api.save(&saving).map_err(|err| format!("{err:#}")))
             }
             Job::Send(changes) => {
-                let outcome = api.send(&changes, &zones, |done| {
+                let outcome = api.send_checked(&changes, &zones, |done| {
                     let _ = sender.send(Message::Progress(done));
                 });
                 let sent = outcome.sent.iter().map(|(_, c)| c.clone()).collect();
@@ -728,7 +728,10 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                 dirty = true;
                 match message {
                     Message::Refreshed(Ok(fresh)) => {
-                        // A refresh asked for meanwhile knows of changes this one may have missed.
+                        if !matches!(view.mode, Mode::Normal) || view.refresh != Refresh::Running {
+                            view.refresh = Refresh::Requested;
+                            continue;
+                        }
                         if view.refresh == Refresh::Running {
                             view.refresh = Refresh::Idle;
                         }
@@ -740,7 +743,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     Message::Streams(id, result) => {
                         streams.insert(id, result.map_or_else(Load::Failed, Load::Ready));
                     }
-                    Message::Checked(result) => view.checked(result),
+                    Message::Checked(id, result) => view.checked_for(id, result),
                     Message::Progress(done) => view.progress(done),
                     Message::Library(result) => view.shelve(result),
                     Message::Saved(result) => view.saved(result),
@@ -993,7 +996,7 @@ mod tests {
             view.press(char_key(c));
         }
         view.press(key(KeyCode::Enter));
-        assert!(matches!(view.job.take(), Some(Job::Check(_))));
+        assert!(matches!(view.job.take(), Some(Job::Check(..))));
         view.press(key(KeyCode::Enter));
         assert!(view.job.is_none(), "not before the check is in");
         let theirs = crate::draft::tests::event(2, 4, "Easy 60m");
@@ -1059,7 +1062,7 @@ mod tests {
         view.job = None;
         view.press(key(KeyCode::Enter));
         assert!(
-            matches!(view.job, Some(Job::Check(_))),
+            matches!(view.job, Some(Job::Check(..))),
             "Enter checks again"
         );
         view.checked(Ok(Conflicts::new()));
@@ -1643,5 +1646,55 @@ mod tests {
         view.press(key(KeyCode::Enter));
         assert!(view.press(char_key('q')) && view.detail.is_none());
         assert!(!view.press(char_key('q')));
+    }
+    #[test]
+    fn audit_typo() {
+        let mut v = drafting();
+        type_keys(&mut v, "jd:qw");
+
+        assert!(
+            v.press(key(KeyCode::Enter)),
+            "qw discarded pending deletion and exited"
+        );
+    }
+    #[test]
+    fn audit_paired() {
+        let mut v = drafting();
+        type_keys(&mut v, "jdW");
+        v.job.take();
+        let mut theirs = v.base.events[1].clone();
+        theirs.paired = true;
+        v.checked(Ok([(theirs.key, Some(theirs))].into()));
+        type_keys(&mut v, "o\n");
+        assert!(
+            !matches!(v.job, Some(Job::Send(_))),
+            "queued deletion of newly paired workout"
+        );
+    }
+    #[test]
+    fn audit_late() {
+        let mut v = drafting();
+        type_keys(&mut v, "jdW");
+        let first = v.job.take();
+        let Some(Job::Check(id, _)) = first else {
+            panic!()
+        };
+        v.press(key(KeyCode::Esc));
+        v.go(33);
+        type_keys(&mut v, "dW");
+        assert!(matches!(v.job.take(), Some(Job::Check(..))));
+        v.checked_for(id, Ok(Conflicts::new()));
+        v.press(key(KeyCode::Enter));
+        if let Some(Job::Send(c)) = v.job {
+            panic!("first reply authorized {} deletions", c.len())
+        }
+    }
+    #[test]
+    fn audit_wq() {
+        let mut v = drafting();
+        type_keys(&mut v, "yp:wq\n");
+        v.checked(Ok(Conflicts::new()));
+        v.press(key(KeyCode::Enter));
+        assert!(v.sent(sent(&v, None, 0)), "quit despite missing result");
     }
 }
