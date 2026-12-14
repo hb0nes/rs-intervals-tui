@@ -1,16 +1,18 @@
 //! Operations on several workouts at once, each in a sheet that previews on the dashboard:
 //! scale, progress, swap and copy weeks.
 
+use crate::keys;
 use chrono::TimeDelta;
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::KeyEvent,
     layout::Rect,
     style::Style,
     text::{Line, Span},
 };
 use uuid::Uuid;
 
+use crate::keys::labels::*;
 use crate::{
     adjust,
     data::Zones,
@@ -83,13 +85,18 @@ impl Proposal {
         }
     }
 
-    fn keys(&self) -> &'static str {
+    fn keys(&self) -> String {
         match self.kind {
             Kind::Scale { .. } => {
-                " < / > 10% · +/- 5% · s fewer or shorter reps · S the same for all · j/k move · Space leave out · Enter apply · Esc drop"
+                format!(
+                    " {} 10% · {INCREASE}/{DECREASE} 5% · {FLIP} reps/time · {FLIP_ALL} all · {ROW_DOWN}/{ROW_UP} move · {INCLUDE} toggle",
+                    crate::palette::Action::Scale.shortcuts()
+                )
             }
             Kind::Progress => {
-                " +/- more or less for this one · j/k move · Space leave out · Enter apply · Esc drop"
+                format!(
+                    " {INCREASE}/{DECREASE} adjust this workout · {ROW_DOWN}/{ROW_UP} move · {INCLUDE} toggle"
+                )
             }
         }
     }
@@ -154,7 +161,7 @@ impl View {
         };
         self.notice = Some(match edits.len() {
             0 => "No change".into(),
-            n => format!("{} {done} · u undoes it", count(n, "workout")),
+            n => format!("{} {done} · {UNDO} undoes it", count(n, "workout")),
         });
         self.edit(edits);
         self.redraft();
@@ -165,14 +172,14 @@ impl View {
         let Mode::Propose(proposal) = &mut self.mode else {
             return;
         };
-        let stop = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        let stop = STOP.matches(key);
         let code = letter(key.code);
-        if stop || matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
+        if stop || matches!(code, keys::BACK | keys::CLOSE) {
             self.mode = Mode::Normal;
             self.redraft();
             return;
         }
-        if code == KeyCode::Enter {
+        if code == keys::OPEN {
             if let Mode::Propose(proposal) = std::mem::take(&mut self.mode) {
                 self.apply(&proposal);
             }
@@ -181,26 +188,34 @@ impl View {
         let last = proposal.list.len() - 1;
         let item = &mut proposal.list[proposal.at];
         match (code, &mut proposal.kind) {
-            (KeyCode::Char('j'), _) => proposal.at = (proposal.at + 1).min(last),
-            (KeyCode::Char('k'), _) => proposal.at = proposal.at.saturating_sub(1),
-            (KeyCode::Char(' '), _) => item.on = !item.on,
-            (KeyCode::Char('s'), Kind::Scale { .. }) => item.flip = !item.flip,
-            (KeyCode::Char('S'), Kind::Scale { shorter, .. }) => {
+            (keys::ROW_DOWN, _) => proposal.at = (proposal.at + 1).min(last),
+            (keys::ROW_UP, _) => proposal.at = proposal.at.saturating_sub(1),
+            (keys::INCLUDE, _) => item.on = !item.on,
+            (keys::FLIP, Kind::Scale { .. }) => item.flip = !item.flip,
+            (keys::FLIP_ALL, Kind::Scale { shorter, .. }) => {
                 *shorter = !*shorter;
                 proposal.list.iter_mut().for_each(|item| item.flip = false);
             }
-            (KeyCode::Char(c), Kind::Scale { percent, .. }) => {
-                let by = match c {
-                    '<' => -10,
-                    '>' => 10,
-                    '-' | '_' => -5,
-                    '+' | '=' => 5,
-                    _ => return,
+            (code, Kind::Scale { percent, .. }) => {
+                let by = match code {
+                    keys::INCREASE | keys::PLUS_ALT => 5,
+                    keys::DECREASE | keys::MINUS_ALT => -5,
+                    _ => match crate::palette::Action::scale_delta(code) {
+                        Some(by) => by,
+                        None => return,
+                    },
                 };
-                *percent = percent.saturating_add_signed(by).clamp(30, 200);
+                *percent = percent.saturating_add_signed(by.into()).clamp(30, 200);
             }
-            (KeyCode::Char(c @ ('+' | '=' | '-' | '_')), Kind::Progress) => {
-                item.notches += if matches!(c, '+' | '=') { 1 } else { -1 };
+            (
+                keys::INCREASE | keys::PLUS_ALT | keys::DECREASE | keys::MINUS_ALT,
+                Kind::Progress,
+            ) => {
+                item.notches += if matches!(code, keys::INCREASE | keys::PLUS_ALT) {
+                    1
+                } else {
+                    -1
+                };
                 item.on = true;
             }
             _ => return,
@@ -226,11 +241,11 @@ impl View {
         if let Some(skipped) = &proposal.skipped {
             rows.push(Row::new(Line::styled(skipped.clone(), MUTED)));
         }
-        let keys = "Enter apply · Esc drop";
+        let keys = format!("{OPEN} apply · {BACK} drop");
         sheet::draw(
             buf,
             area,
-            (&proposal.title(), keys),
+            (&proposal.title(), &keys),
             &rows,
             proposal.at,
             true,
@@ -309,19 +324,19 @@ impl View {
         let Mode::Week(pick) = &mut self.mode else {
             return;
         };
-        let stop = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        let stop = STOP.matches(key);
         let last = self.report.weeks.len() - 1;
         match letter(key.code) {
-            KeyCode::Char('j') => pick.at = (pick.at + 1).min(last),
-            KeyCode::Char('k') => pick.at = pick.at.saturating_sub(1),
-            KeyCode::Enter => {
+            keys::ROW_DOWN => pick.at = (pick.at + 1).min(last),
+            keys::ROW_UP => pick.at = pick.at.saturating_sub(1),
+            keys::OPEN => {
                 self.redraft();
                 if let Mode::Week(pick) = std::mem::take(&mut self.mode) {
                     self.take_week(&pick);
                 }
                 return;
             }
-            _ if stop || matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) => {
+            _ if stop || matches!(key.code, keys::BACK | keys::CLOSE) => {
                 self.mode = Mode::Normal;
                 self.redraft();
                 return;
@@ -384,16 +399,19 @@ impl View {
                 .right(format!("load {load}"))
             })
             .collect();
-        let keys = "Enter apply · j/k week · Esc drop";
-        sheet::draw(buf, area, (&title, keys), &rows, pick.at, true);
+        let keys = week_keys();
+        sheet::draw(buf, area, (&title, &keys), &rows, pick.at, true);
     }
 }
 
+fn week_keys() -> String {
+    format!("{ROW_DOWN}/{ROW_UP} week · {OPEN} apply · {BACK} drop")
+}
 /// The keys of a sheet, for the footer.
-pub fn footer(mode: &Mode) -> &'static str {
+pub fn footer(mode: &Mode) -> String {
     match mode {
         Mode::Propose(proposal) => proposal.keys(),
-        _ => " j/k week · Enter apply · Esc drop",
+        _ => format!(" {}", week_keys()),
     }
 }
 

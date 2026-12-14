@@ -373,13 +373,15 @@ pub fn compare(
     selected: Option<usize>,
 ) {
     let aligned = matched(windows);
-    let block = panel(if selected.is_some() {
-        "Reps · correct lap matches"
+    let key = crate::keys::labels::MATCH;
+    let title = if selected.is_some() {
+        "Reps · correct lap matches".to_owned()
     } else if aligned {
-        "Reps · matched work laps · m correct"
+        format!("Reps · matched work laps · {key} correct")
     } else {
-        "Reps · scheduled windows from run start · m correct"
-    });
+        format!("Reps · scheduled windows from run start · {key} correct")
+    };
+    let block = panel(&title);
     let inner = block.inner(area);
     block.render(area, buf);
     let mut lines = vec![Line::styled(

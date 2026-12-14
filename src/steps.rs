@@ -10,6 +10,7 @@ use ratatui::{
 };
 use tui_input::Input;
 
+use crate::keys::labels::*;
 use crate::{
     adjust::follow,
     data::{Target, Zones},
@@ -28,7 +29,9 @@ use crate::{
 pub const DEFAULT_NAME: &str = "Easy 30m";
 pub const STEADY: &str = "- 30m 70-76% Pace";
 const REST: &str = "- 1m 1-60% Pace intensity=rest";
-const NO_PACE: &str = "No pace to adjust · i types one · E edits the text";
+fn no_pace() -> String {
+    format!("No pace to adjust · {TYPE} types one · {TEXT} edits the text")
+}
 
 /// A workout being edited. Every change goes into its text, so what the table doesn't show
 /// stays as it is.
@@ -255,11 +258,9 @@ impl Editor {
     }
     pub fn press(&mut self, key: KeyEvent, zones: &Zones) -> Pressed {
         let before = self.snapshot();
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.typing.is_none()
-            && matches!((ctrl, key.code), (false, keys::UNDO) | (true, keys::REDO))
-        {
-            let (from, to) = if ctrl {
+        let redo = REDO.matches(key);
+        if self.typing.is_none() && (UNDO.matches(key) || redo) {
+            let (from, to) = if redo {
                 (&mut self.redo, &mut self.undo)
             } else {
                 (&mut self.undo, &mut self.redo)
@@ -270,7 +271,7 @@ impl Editor {
                 self.notice = None;
             } else {
                 self.notice = Some(
-                    if ctrl {
+                    if redo {
                         "Nothing to redo"
                     } else {
                         "Nothing to undo"
@@ -295,12 +296,12 @@ impl Editor {
     fn input(&mut self, key: KeyEvent, zones: &Zones) -> Pressed {
         self.notice = None;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let stop = control && key.code == KeyCode::Char('c');
+        let stop = STOP.matches(key);
         if let Some((what, input)) = &mut self.typing {
             match key.code {
-                KeyCode::Esc => self.typing = None,
+                keys::BACK => self.typing = None,
                 _ if stop => self.typing = None,
-                KeyCode::Enter => {
+                keys::OPEN => {
                     let (what, text) = (*what, input.value().trim().to_string());
                     if self.typed(what, &text) {
                         self.typing = None;
@@ -323,8 +324,8 @@ impl Editor {
         match code {
             _ if stop => return Pressed::Drop,
             _ if control => {}
-            KeyCode::Esc if self.anchor.take().is_some() || n > 0 || gg => return Pressed::Stay,
-            KeyCode::Esc | KeyCode::Char('q') => return Pressed::Drop,
+            keys::BACK if self.anchor.take().is_some() || n > 0 || gg => return Pressed::Stay,
+            keys::BACK | keys::CLOSE => return Pressed::Drop,
             keys::EXPAND if self.group.is_some() => {
                 let group = self.group.take().unwrap();
                 if self.at >= group.rows.end {
@@ -355,17 +356,18 @@ impl Editor {
             | keys::VISUAL
                 if self.group.is_some() =>
             {
-                self.notice =
-                    Some("Linked set · f expands copies before structural edits · u undo".into());
+                self.notice = Some(format!(
+                    "Linked set · {EXPAND} expands copies before structural edits · {UNDO} undo"
+                ));
             }
             keys::VISUAL => {
                 if self.anchor.take().is_none() {
                     self.anchor = Some(self.at)
                 }
             }
-            KeyCode::Char('g') if gg => self.at = 0,
-            KeyCode::Char('g') => self.pending_g = true,
-            KeyCode::Char('G') => self.at = self.rows().len() - 1,
+            keys::FIRST if gg => self.at = 0,
+            keys::FIRST => self.pending_g = true,
+            keys::LAST => self.at = self.rows().len() - 1,
             keys::YANK => self.yank_steps(false),
             keys::DELETE if self.anchor.is_some() => self.yank_steps(true),
             keys::PASTE => self.paste_steps(),
@@ -378,17 +380,17 @@ impl Editor {
                     self.adjust_many(by, if n == 0 { times } else { n })
                 }
             }
-            KeyCode::Enter => return Pressed::Keep,
+            keys::OPEN => return Pressed::Keep,
             keys::TEXT => return Pressed::Text,
-            KeyCode::Char(c @ ('j' | 'k')) => {
+            KeyCode::Char(c @ (keys::J | keys::K)) => {
                 let len = self.rows().len();
                 let by = n.max(1) as usize % len;
-                self.at = (self.at + if c == 'j' { by } else { len - by }) % len;
+                self.at = (self.at + if c == keys::J { by } else { len - by }) % len;
             }
-            KeyCode::Char('h') => self.pace = false,
-            KeyCode::Char('l') => self.pace = true,
-            keys::INCREASE | KeyCode::Char('=') => self.adjust_many(1, n.max(1)),
-            keys::DECREASE | KeyCode::Char('_') => self.adjust_many(-1, n.max(1)),
+            keys::LEFT => self.pace = false,
+            keys::RIGHT => self.pace = true,
+            keys::INCREASE | keys::PLUS_ALT => self.adjust_many(1, n.max(1)),
+            keys::DECREASE | keys::MINUS_ALT => self.adjust_many(-1, n.max(1)),
             keys::TYPE => self.typing = Some((Typing::Value, self.value().into())),
             keys::NAME => {
                 self.typing = Some((Typing::Name, self.event.name.clone().into()));
@@ -534,7 +536,7 @@ impl Editor {
             self.script = script;
             self.at = *self.range().start();
         } else {
-            self.notice = Some("Yanked · p paste".into());
+            self.notice = Some(format!("Yanked · {PASTE} paste"));
         }
         self.register = Some((block, lines));
         self.anchor = None;
@@ -747,7 +749,7 @@ impl Editor {
                         self.notice = Some("Target limit reached".into());
                     }
                 } else {
-                    self.notice = Some(NO_PACE.into());
+                    self.notice = Some(no_pace());
                 }
             }
         }
@@ -843,7 +845,9 @@ impl Editor {
             self.script.insert(line + 1, &[REST]);
             self.script.insert(line, &["2x"]);
         } else {
-            self.notice = Some("Only a step on its own can repeat · E edits the text".into());
+            self.notice = Some(format!(
+                "Only a step on its own can repeat · {TEXT} edits the text"
+            ));
         }
     }
 
@@ -869,7 +873,10 @@ impl Editor {
             };
             let mut spans = vec![ui::badge(label.trim(), ui::EASY), Span::raw(" ")];
             spans.extend(field(input));
-            let hint = self.notice.as_deref().unwrap_or("Enter set · Esc back");
+            let hint = self
+                .notice
+                .clone()
+                .unwrap_or_else(|| format!("{OPEN} set · {BACK} back"));
             spans.push(Span::styled(format!("  {hint}"), MUTED));
             return spans;
         }
@@ -903,9 +910,12 @@ impl Editor {
                     Style::new().fg(PLAN).bold(),
                 ),
                 Span::raw(if self.group.is_some() {
-                    format!("{} · Enter keep linked", keys::hints(keys::Scope::Set))
+                    format!("{} · {OPEN} keep linked", keys::hints(keys::Scope::Set))
                 } else {
-                    format!("hjkl · {} · ? help", keys::hints(keys::Scope::Step))
+                    format!(
+                        "{LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} · {} · {HELP} help",
+                        keys::hints(keys::Scope::Step)
+                    )
                 }),
             ],
         }
@@ -916,8 +926,8 @@ impl Editor {
         let rows = self.rows();
         let day = self.event.start.format("%a %m-%d");
         let title = format!("{day} · {}", self.event.name);
-        let keys = "Enter keep · Esc drop";
-        let inner = sheet::frame(buf, area, (&title, keys), rows.len() as u16 + 7);
+        let keys = format!("{OPEN} keep · {BACK} drop");
+        let inner = sheet::frame(buf, area, (&title, &keys), rows.len() as u16 + 7);
         let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
         let bars = Rect {
             height: inner.height.min(2),
@@ -1203,7 +1213,7 @@ mod tests {
         assert_eq!(e.event.name, "Easy 51m");
         let mut e = editor("Run", "- 45m 71% HR");
         press(&mut e, "l+");
-        assert_eq!(e.notice.as_deref(), Some(NO_PACE));
+        assert_eq!(e.notice.as_deref(), Some(no_pace().as_str()));
         press(&mut e, "i70-75\n");
         assert_eq!(e.event.description, "- 45m 70-75% Pace 71% HR");
     }

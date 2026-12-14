@@ -18,6 +18,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 
+use crate::keys::labels::*;
 use crate::{
     api::Api,
     data::{Report, Streams},
@@ -139,13 +140,19 @@ impl View {
 
     /// Handles a key; false ends the program.
     fn press(&mut self, key: KeyEvent) -> bool {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
+        {
+            return true;
+        }
         if let Some(help) = &mut self.help {
             if !help.press(key) {
                 self.help = None;
             }
             return true;
         }
-        if key.code == keys::HELP
+        if HELP.matches(key)
             && (matches!(
                 self.mode,
                 Mode::Normal | Mode::Review(_) | Mode::Carry(_) | Mode::Week(_) | Mode::Propose(_)
@@ -170,9 +177,9 @@ impl View {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('c') => return self.quit(),
-                keys::REDO if self.on_dashboard() => self.travel(false),
-                keys::PAGE_DOWN | keys::PAGE_UP => {
+                _ if STOP.matches(key) => return self.quit(),
+                _ if REDO.matches(key) && self.on_dashboard() => self.travel(false),
+                _ if PAGE_DOWN.matches(key) || PAGE_UP.matches(key) => {
                     let top = match (&mut self.detail, &mut self.zoom) {
                         (Some(detail), _) => {
                             detail.reps = false;
@@ -182,15 +189,15 @@ impl View {
                         (None, None) => &mut self.dashboard_top,
                     };
                     let step = (self.height / 2).max(1);
-                    *top = if key.code == keys::PAGE_DOWN {
+                    *top = if PAGE_DOWN.matches(key) {
                         top.saturating_add(step)
                     } else {
                         top.saturating_sub(step)
                     };
                 }
-                keys::GRAPH => self.settings.graph = self.settings.graph.next(),
-                keys::THEME => self.settings.theme = self.settings.theme.next(),
-                keys::LAYOUT if self.detail.is_none() && self.zoom.is_none() => {
+                _ if GRAPH.matches(key) => self.settings.graph = self.settings.graph.next(),
+                _ if THEME.matches(key) => self.settings.theme = self.settings.theme.next(),
+                _ if LAYOUT.matches(key) && self.detail.is_none() && self.zoom.is_none() => {
                     self.settings.cards = !self.settings.cards;
                     self.reveal = Some(Reveal::Panel);
                 }
@@ -215,7 +222,7 @@ impl View {
         self.selection = None;
         match code {
             keys::NEXT | keys::PREV => {
-                let forward = code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
+                let forward = code == keys::NEXT && !key.modifiers.contains(KeyModifiers::SHIFT);
                 let first = if self.zoom.is_some() { DAYS + 1 } else { 0 };
                 let count = PANEL_NAMES.len() - first;
                 self.focus =
@@ -225,8 +232,10 @@ impl View {
                 }
                 self.reveal = Some(Reveal::Panel);
             }
-            KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.navigate(c),
-            KeyCode::Enter if self.focus == 0 && self.zoom.is_none() => {
+            KeyCode::Char(
+                c @ (keys::H | keys::J | keys::K | keys::L | keys::SHIFT_H | keys::SHIFT_L),
+            ) => self.navigate(c),
+            keys::OPEN if self.focus == 0 && self.zoom.is_none() => {
                 self.focus = DAYS;
                 self.reveal = Some(Reveal::Panel);
             }
@@ -245,7 +254,7 @@ impl View {
                     frame: detail::Frame::default(),
                 });
             }
-            KeyCode::Enter if self.focus > DAYS && self.zoom.is_none() => {
+            keys::OPEN if self.focus > DAYS && self.zoom.is_none() => {
                 let len = self.report.weeks.len().div_ceil(2);
                 let start = (self.day / 7)
                     .saturating_sub(len / 2)
@@ -352,9 +361,16 @@ impl View {
         let mut close = false;
         if matches!(
             key.code,
-            KeyCode::Char('h' | 'l' | 'H' | 'L' | '0' | '$' | 'g' | 'G')
-                | KeyCode::Home
-                | KeyCode::End
+            keys::LEFT
+                | keys::RIGHT
+                | keys::EARLIER
+                | keys::LATER
+                | keys::START
+                | keys::END
+                | keys::START_ALT
+                | keys::END_ALT
+                | keys::HOME_KEY
+                | keys::END_KEY
                 | KeyCode::Left
                 | KeyCode::Right
                 | keys::MARK
@@ -364,7 +380,7 @@ impl View {
             detail.top = 0;
         }
         match key.code {
-            KeyCode::Char('q') => close = true,
+            keys::CLOSE => close = true,
             keys::MATCH if !detail.frame.assignments.is_empty() && !laps.is_empty() => {
                 cursor.correcting = Some(
                     cursor
@@ -393,16 +409,16 @@ impl View {
                     detail.reps = false;
                     detail.top = 0;
                 } else {
-                    self.notice = Some("Mark a smaller range with Space twice".into());
+                    self.notice = Some(format!("Mark a smaller range with {MARK} twice"));
                 }
             }
-            KeyCode::Esc if cursor.zoom().is_some() => {
+            keys::BACK if cursor.zoom().is_some() => {
                 cursor.zoom_out();
                 detail.reps = false;
                 detail.top = 0;
             }
-            KeyCode::Esc if cursor.span().is_none() => close = true,
-            KeyCode::Esc => {
+            keys::BACK if cursor.span().is_none() => close = true,
+            keys::BACK => {
                 *cursor = Cursor {
                     at: cursor.at,
                     pins: std::mem::take(&mut cursor.pins),
@@ -410,14 +426,12 @@ impl View {
                     ..Cursor::default()
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => {
-                cursor.at = cursor.at.saturating_sub(column).max(first)
-            }
-            KeyCode::Char('l') | KeyCode::Right => cursor.at = (cursor.at + column).min(last),
-            KeyCode::Char('H') => cursor.at = cursor.at.saturating_sub(10 * column).max(first),
-            KeyCode::Char('L') => cursor.at = (cursor.at + 10 * column).min(last),
-            KeyCode::Char('0' | 'g') | KeyCode::Home => cursor.at = first,
-            KeyCode::Char('$' | 'G') | KeyCode::End => cursor.at = last,
+            keys::LEFT | KeyCode::Left => cursor.at = cursor.at.saturating_sub(column).max(first),
+            keys::RIGHT | KeyCode::Right => cursor.at = (cursor.at + column).min(last),
+            keys::EARLIER => cursor.at = cursor.at.saturating_sub(10 * column).max(first),
+            keys::LATER => cursor.at = (cursor.at + 10 * column).min(last),
+            keys::START | keys::START_ALT | keys::HOME_KEY => cursor.at = first,
+            keys::END | keys::END_ALT | keys::END_KEY => cursor.at = last,
             keys::MARK => {
                 cursor.lap = None;
                 match cursor.mark.take() {
@@ -428,8 +442,8 @@ impl View {
                     }
                 }
             }
-            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up if !laps.is_empty() => {
-                let forward = matches!(key.code, KeyCode::Char('j') | KeyCode::Down);
+            keys::ROW_DOWN | keys::ROW_UP | keys::PICK_DOWN | keys::PICK_UP if !laps.is_empty() => {
+                let forward = matches!(key.code, keys::ROW_DOWN | keys::PICK_DOWN);
                 let n = match cursor.lap {
                     None if forward => 0,
                     None => laps.len() - 1,
@@ -450,10 +464,10 @@ impl View {
                     lap: Some(n),
                 };
             }
-            KeyCode::Tab | KeyCode::BackTab => {
+            keys::NEXT | keys::PREV => {
                 let count = self.report.calendar[detail.day].pairs().len().max(1);
                 let forward =
-                    key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
+                    key.code == keys::NEXT && !key.modifiers.contains(KeyModifiers::SHIFT);
                 detail.pair = (detail.pair + if forward { 1 } else { count - 1 }) % count;
                 detail.cursor = Cursor {
                     pins: self
@@ -501,8 +515,8 @@ impl View {
         let weekly_chart = matches!(self.focus, 2 | 3);
         if self.zoom.is_some() {
             match c {
-                'h' | 'l' => self.step(c == 'l', weekly_chart),
-                'H' | 'L' => self.step(c == 'L', true),
+                keys::H | keys::L => self.step(c == keys::L, weekly_chart),
+                keys::SHIFT_H | keys::SHIFT_L => self.step(c == keys::SHIFT_L, true),
                 _ => {}
             }
             return;
@@ -512,39 +526,39 @@ impl View {
         let wrap =
             |i: usize, forward: bool, len: usize| (i + if forward { 1 } else { len - 1 }) % len;
         match (self.focus, c) {
-            (0, 'j' | 'k') => {
-                self.select_week(wrap(week, c == 'j', weeks));
+            (0, keys::J | keys::K) => {
+                self.select_week(wrap(week, c == keys::J, weeks));
                 self.reveal = Some(Reveal::Week);
             }
-            (DAYS, 'H' | 'L') => {
+            (DAYS, keys::SHIFT_H | keys::SHIFT_L) => {
                 let days = self.report.days.len();
-                self.go((self.day + if c == 'L' { 7 } else { days - 7 }) % days);
+                self.go((self.day + if c == keys::SHIFT_L { 7 } else { days - 7 }) % days);
                 self.reveal = Some(Reveal::Panel);
             }
             (DAYS, _) => {
                 // j/k pass through every workout of a day before leaving it.
                 match c {
-                    'j' if self.pair < self.last_pair(self.day) => self.pair += 1,
-                    'k' if self.pair > 0 => self.pair -= 1,
+                    keys::J if self.pair < self.last_pair(self.day) => self.pair += 1,
+                    keys::K if self.pair > 0 => self.pair -= 1,
                     _ => {
                         let cols = if self.settings.cards { self.columns } else { 1 };
                         self.go(week * 7 + crate::days::step(self.day % 7, c, cols));
-                        if c == 'k' {
+                        if c == keys::K {
                             self.pair = self.last_pair(self.day);
                         }
                     }
                 }
                 self.reveal = Some(Reveal::Panel);
             }
-            (2 | 3, 'h' | 'l' | 'H' | 'L') => {
-                let forward = c.eq_ignore_ascii_case(&'l');
+            (2 | 3, keys::H | keys::L | keys::SHIFT_H | keys::SHIFT_L) => {
+                let forward = c.eq_ignore_ascii_case(&keys::L);
                 self.select_week(wrap(week, forward, weeks));
             }
-            (_, 'h' | 'l') if !weekly_chart && self.focus > DAYS => {
-                self.go(wrap(self.day, c == 'l', self.report.days.len()));
+            (_, keys::H | keys::L) if !weekly_chart && self.focus > DAYS => {
+                self.go(wrap(self.day, c == keys::L, self.report.days.len()));
             }
-            (_, 'H' | 'L') if self.focus > DAYS => {
-                self.select_week(wrap(week, c == 'L', weeks));
+            (_, keys::SHIFT_H | keys::SHIFT_L) if self.focus > DAYS => {
+                self.select_week(wrap(week, c == keys::SHIFT_L, weeks));
             }
             _ => {}
         }
@@ -696,7 +710,7 @@ impl View {
     fn keys(&self) -> (&'static str, Color, String, String) {
         let theme = self.settings.theme.name();
         let date = self.report.date(self.day).format("%a %d %b");
-        let run_hints;
+
         if self
             .detail
             .as_ref()
@@ -707,30 +721,37 @@ impl View {
                 ACCENT,
                 String::new(),
                 format!(
-                    " {} · ?",
+                    " {} · {HELP}",
                     keys::hints(keys::Scope::Match).replace(" · ", "  ")
                 ),
             );
         }
         let (mode, role, hints) = if self.detail.is_some() {
-            run_hints = keys::hints(keys::Scope::Run);
-            ("RUN", ui::ACTUAL, run_hints.as_str())
+            ("RUN", ui::ACTUAL, keys::hints(keys::Scope::Run))
         } else if self.zoom.is_some() {
-            ("ZOOM", ui::PLAN, "h/l pan · H/L weeks · q back")
+            (
+                "ZOOM",
+                ui::PLAN,
+                format!("{LEFT}/{RIGHT} pan · {EARLIER}/{LATER} weeks · {CLOSE} back"),
+            )
         } else {
             (
                 "NORMAL",
                 ACCENT,
                 match self.focus {
-                    0 => "j/k week · Enter days · :",
-                    DAYS => "hjkl · H/L week · e edit · o new · :",
-                    _ => "h/l move · Enter zoom",
+                    0 => format!("{ROW_DOWN}/{ROW_UP} week · {OPEN} days · {COMMAND}"),
+                    DAYS => format!(
+                        "{LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} · {EARLIER}/{LATER} week · {} edit · {} new · {COMMAND}",
+                        crate::palette::Action::Steps.key(),
+                        crate::palette::Action::New.key()
+                    ),
+                    _ => format!("{LEFT}/{RIGHT} move · {OPEN} zoom"),
                 },
             )
         };
         let state = match &self.refresh {
             Refresh::Running | Refresh::Requested => "refreshing…".to_string(),
-            Refresh::Failed(e) => format!("R retry · {e}"),
+            Refresh::Failed(e) => format!("{REFRESH} retry · {e}"),
             Refresh::Idle => {
                 if self.focus > DAYS || self.detail.is_some() {
                     format!("{} · {theme}", self.settings.graph.name())
@@ -755,14 +776,17 @@ impl View {
             mode,
             role,
             format!(" {panel}{date} "),
-            format!(" {hints} · ? · {state}"),
+            format!(" {hints} · {HELP} · {state}"),
         )
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>, streams: &HashMap<String, Load>, color: bool) {
         let area = frame.area();
         if area.width < 30 || area.height < 5 {
-            frame.render_widget(Paragraph::new("Widen terminal · q quit"), area);
+            frame.render_widget(
+                Paragraph::new(format!("Widen terminal · {CLOSE} quit")),
+                area,
+            );
             return;
         }
         let width = area.width.min(240);
@@ -1847,6 +1871,11 @@ mod tests {
             "starts on the last folder, and asks"
         );
         assert!(draw(&view).contains("Workouts already has Hills"));
+        for code in ['r', 'k'] {
+            view.press(KeyEvent::new(KeyCode::Char(code), KeyModifiers::CONTROL));
+            assert_eq!(place(&mut view), None);
+            assert!(draw(&view).contains("Workouts already has Hills"));
+        }
         type_keys(&mut view, "k");
         assert_eq!(place(&mut view).unwrap().1, Place::Folder(8));
         view.saved(Ok(()));

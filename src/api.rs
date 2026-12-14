@@ -147,7 +147,9 @@ impl Api {
                 !event
                     .uid
                     .is_some_and(|id| changes.contains_key(&PlanKey::New(id))),
-                "Workout already created · Esc then R to reconcile before sending"
+                "Workout already created · {} then {} to reconcile before sending",
+                crate::keys::labels::BACK,
+                crate::keys::labels::REFRESH
             );
             there.insert(event.key, event);
         }

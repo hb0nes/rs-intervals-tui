@@ -1,8 +1,9 @@
 //! The Intervals.icu workout library: planning from its templates, and saving workouts to it.
 
+use crate::keys;
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::KeyEvent,
     layout::Rect,
     style::Style,
     text::{Line, Span},
@@ -13,6 +14,7 @@ use std::{fs, io, path::PathBuf};
 use tui_input::Input;
 use uuid::Uuid;
 
+use crate::keys::labels::*;
 use crate::{
     data::{RawStep, Workout, Zones},
     days::{clock, profile},
@@ -295,12 +297,12 @@ impl View {
         let Mode::Pick(picker) = &self.mode else {
             return;
         };
-        let stop = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        let stop = STOP.matches(key);
         let found = self.found(picker);
         let (n, empty) = (found.len(), matches!(found.get(picker.at), Some(None)));
         let (from, event) = (picker.from, self.template(picker));
-        if stop || matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-            let enter = key.code == KeyCode::Enter;
+        if stop || matches!(key.code, keys::BACK | keys::OPEN) {
+            let enter = key.code == keys::OPEN;
             if enter && n == 0 {
                 return;
             }
@@ -318,24 +320,23 @@ impl View {
             return;
         }
         if let Mode::Pick(picker) = &mut self.mode {
-            let control = key.modifiers.contains(KeyModifiers::CONTROL);
-            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-                picker.source = (picker.source + if key.code == KeyCode::Tab { 1 } else { 3 }) % 4;
+            if matches!(key.code, keys::NEXT | keys::PREV) {
+                picker.source = (picker.source + if key.code == keys::NEXT { 1 } else { 3 }) % 4;
                 picker.at = 0;
-            } else if control && key.code == crate::keys::FILTER {
+            } else if FILTER.matches(key) {
                 picker.target = (picker.target + 1) % 3;
                 picker.at = 0;
-            } else if key.code == crate::keys::FAVOURITE {
+            } else if FAVOURITE.matches(key) {
                 if let Some(e) = event {
                     self.collection.star(&e);
                     if picker.source == 2 {
                         picker.at = picker.at.min(n.saturating_sub(2));
                     }
                 }
-            } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            } else if matches!(key.code, keys::PREVIEW_UP | keys::PREVIEW_DOWN) {
                 picker.scroll = picker
                     .scroll
-                    .saturating_add_signed(if key.code == KeyCode::PageUp { -3 } else { 3 });
+                    .saturating_add_signed(if key.code == keys::PREVIEW_UP { -3 } else { 3 });
                 return;
             } else if let Some(at) = palette::moved(key, Some(picker.at), n) {
                 picker.at = at;
@@ -370,7 +371,9 @@ impl View {
             (picker.at + 1).min(found.len()),
             found.len()
         );
-        let keys = "Tab source · Ctrl-F filter · * favourite · PgDn steps · Enter add · Esc";
+        let keys = format!(
+            "{NEXT} source · {FILTER} filter · {FAVOURITE} favourite · {PREVIEW_DOWN} steps · {OPEN} add · {BACK}"
+        );
         // The state of the library takes a line of its own.
         let note = if picker.source != 0 {
             None
@@ -379,14 +382,17 @@ impl View {
                 (Refresh::Failed(err), _) => Some(Span::styled(err.clone(), HARD)),
                 (_, None) => Some(Span::styled("Loading your library…", MUTED)),
                 (_, Some(_)) if templates.is_empty() => Some(Span::styled(
-                    "Your Intervals.icu library is empty · S saves the workout under the cursor",
+                    format!(
+                        "Your Intervals.icu library is empty · {} saves the workout under the cursor",
+                        palette::Action::Save.key()
+                    ),
                     MUTED,
                 )),
                 _ => None,
             }
         };
         let extra = 2 * u16::from(note.is_some());
-        let inner = sheet::frame(buf, area, (&title, keys), height + extra);
+        let inner = sheet::frame(buf, area, (&title, &keys), height + extra);
         let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
         if inner.height < 3 + extra {
             return;
@@ -518,12 +524,12 @@ impl View {
         let Mode::Save(save) = &mut self.mode else {
             return;
         };
-        let stop = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        let stop = STOP.matches(key);
         if save.ask == Ask::Saving {
             return;
         }
         save.problem = None;
-        if stop || key.code == KeyCode::Esc {
+        if stop || key.code == keys::BACK {
             save.ask = match save.ask {
                 Ask::NewFolder | Ask::Replace(_) if !stop => Ask::Folder,
                 Ask::Folder if !stop => Ask::Name,
@@ -535,17 +541,17 @@ impl View {
             return;
         }
         match (save.ask, key.code) {
-            (Ask::Name, KeyCode::Enter) if save.name.value().trim().is_empty() => {
+            (Ask::Name, keys::OPEN) if save.name.value().trim().is_empty() => {
                 save.problem = Some("The name is empty".into());
             }
-            (Ask::Name, KeyCode::Enter) => save.ask = Ask::Folder,
+            (Ask::Name, keys::OPEN) => save.ask = Ask::Folder,
             (Ask::Name, _) => type_into(&mut save.name, key),
             (Ask::Folder, _) if self.library.is_none() => {
-                if key.code == KeyCode::Enter {
+                if key.code == keys::OPEN {
                     self.want_library();
                 }
             }
-            (Ask::Folder, KeyCode::Enter) => match folders.get(save.at) {
+            (Ask::Folder, keys::OPEN) => match folders.get(save.at) {
                 Some(&(id, _)) => self.save_in(id),
                 None => save.ask = Ask::NewFolder,
             },
@@ -553,14 +559,14 @@ impl View {
                 let n = folders.len() + 1;
                 let code = crate::planner::letter(key.code);
                 let code = match code {
-                    KeyCode::Char('j') => KeyCode::Down,
-                    KeyCode::Char('k') => KeyCode::Up,
+                    keys::ROW_DOWN => keys::PICK_DOWN,
+                    keys::ROW_UP => keys::PICK_UP,
                     other => other,
                 };
                 let key = KeyEvent { code, ..key };
                 save.at = palette::moved(key, Some(save.at), n).unwrap_or(save.at);
             }
-            (Ask::NewFolder, KeyCode::Enter) => {
+            (Ask::NewFolder, keys::OPEN) => {
                 let name = save.folder.value().trim().to_string();
                 if name.is_empty() {
                     save.problem = Some("The name is empty".into());
@@ -572,8 +578,8 @@ impl View {
                 }
             }
             (Ask::NewFolder, _) => type_into(&mut save.folder, key),
-            (Ask::Replace(id), KeyCode::Char('r')) => self.send_to(Place::Over(id)),
-            (Ask::Replace(_), KeyCode::Char('k')) => {
+            (Ask::Replace(id), _) if REPLACE.matches(key) => self.send_to(Place::Over(id)),
+            (Ask::Replace(_), _) if BOTH.matches(key) => {
                 if let Some(&(id, _)) = folders.get(save.at) {
                     self.send_to(Place::Folder(id));
                 }
@@ -667,15 +673,23 @@ impl View {
         };
         let cursor = self.library.is_some() && matches!(save.ask, Ask::Folder | Ask::NewFolder);
         let (warning, keys) = match save.ask {
-            Ask::Name => (None, "Enter pick a folder · Esc back"),
-            Ask::Folder if self.library.is_none() => (None, "Enter try again · Esc back"),
-            Ask::Folder => (None, "Enter save · j/k folder · Esc back"),
-            Ask::NewFolder => (None, "Enter save · Esc back"),
-            Ask::Saving => (None, "Saving…"),
+            Ask::Name => (None, format!("{OPEN} pick a folder · {BACK} back")),
+            Ask::Folder if self.library.is_none() => {
+                (None, format!("{OPEN} try again · {BACK} back"))
+            }
+            Ask::Folder => (
+                None,
+                format!("{OPEN} save · {ROW_DOWN}/{ROW_UP} folder · {BACK} back"),
+            ),
+            Ask::NewFolder => (None, format!("{OPEN} save · {BACK} back")),
+            Ask::Saving => (None, "Saving…".into()),
             Ask::Replace(_) => {
                 let folder = folders.get(save.at).map_or("", |f| f.name.as_str());
                 let text = format!("{folder} already has {}", save.name.value().trim());
-                (Some(text), "r replace it · k keep both · Esc back")
+                (
+                    Some(text),
+                    format!("{REPLACE} replace it · {BOTH} keep both · {BACK} back"),
+                )
             }
         };
         if let Some(text) = warning.or(save.problem.clone()) {
@@ -687,7 +701,7 @@ impl View {
             }
         }
         let at = at.min(rows.len() - 1);
-        sheet::draw(buf, area, ("Save to library", keys), &rows, at, cursor);
+        sheet::draw(buf, area, ("Save to library", &keys), &rows, at, cursor);
     }
 }
 

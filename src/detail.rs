@@ -6,6 +6,7 @@ use ratatui::{
     widgets::{Block, BorderType, Cell, Paragraph, Row, Table, Widget},
 };
 
+use crate::keys::labels::*;
 use crate::{
     data::{Planned, Report, Run, Stats, Step, Streams, Zones},
     days::{DASHED, clock, pace, profile, status, zone_color},
@@ -612,20 +613,20 @@ fn charts(
     }
     let hint = if cursor.zoom().is_some() && cursor.mark.is_none() && cursor.zoom() == cursor.range
     {
-        Span::styled("Esc zoom out ", ACCENT)
+        Span::styled(format!("{BACK} zoom out "), ACCENT)
     } else if cursor.mark.is_some() {
-        Span::styled("Space ends the range ", ORANGE)
+        Span::styled(format!("{MARK} ends the range "), ORANGE)
     } else if cursor.range.is_some() {
         Span::styled(
             if cursor.zoom().is_some() {
-                "z zoom · Esc out "
+                format!("{ZOOM} zoom · {BACK} out ")
             } else {
-                "z zoom · Esc clear "
+                format!("{ZOOM} zoom · {BACK} clear ")
             },
             MUTED,
         )
     } else {
-        Span::styled("Space marks a range ", MUTED)
+        Span::styled(format!("{MARK} marks a range "), MUTED)
     };
     let row = Rect::new(inner.x + 1, axis + 2, inner.width.saturating_sub(1), 1);
     Paragraph::new(Line::from(readout)).render(row, buf);
@@ -707,7 +708,9 @@ fn range(run: &Run, streams: Option<&Streams>, cursor: &Cursor, area: Rect, buf:
     let lines = match (span, streams) {
         (Some((a, b)), Some(s)) => vec![stats_line(&s.stats(a, b))],
         _ => vec![Line::styled(
-            " Space at two points measures between them; j/k steps through laps.",
+            format!(
+                " {MARK} at two points measures between them. {ROW_DOWN}/{ROW_UP} steps through laps."
+            ),
             MUTED,
         )],
     };

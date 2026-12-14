@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use crate::keys;
 use chrono::Datelike;
 use ratatui::{
     buffer::Buffer,
@@ -259,12 +260,12 @@ fn lines(day: &Day) -> u16 {
 pub(crate) fn step(slot: usize, direction: char, cols: usize) -> usize {
     let cols = cols.max(1);
     match direction {
-        'l' => (slot + 1) % 7,
-        'h' => (slot + 6) % 7,
-        'j' if slot + cols < 7 => slot + cols,
-        'j' => slot % cols,
-        'k' if slot >= cols => slot - cols,
-        'k' => (slot % cols..7).step_by(cols).next_back().unwrap_or(slot),
+        keys::L => (slot + 1) % 7,
+        keys::H => (slot + 6) % 7,
+        keys::J if slot + cols < 7 => slot + cols,
+        keys::J => slot % cols,
+        keys::K if slot >= cols => slot - cols,
+        keys::K => (slot % cols..7).step_by(cols).next_back().unwrap_or(slot),
         _ => slot,
     }
 }

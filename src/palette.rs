@@ -1,12 +1,13 @@
 //! The `:` line: vim's commands, and every operation by name.
 
+use crate::keys;
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent},
     layout::Rect,
     style::Style,
     text::{Line, Span},
@@ -14,6 +15,7 @@ use ratatui::{
 };
 use tui_input::Input;
 
+use crate::keys::labels::*;
 use crate::{
     planner::{field, type_into},
     sheet,
@@ -106,6 +108,32 @@ const OPERATIONS: [Operation; 19] = [
     ),
 ];
 
+impl Action {
+    pub fn shortcuts(self) -> &'static str {
+        OPERATIONS.iter().find(|op| op.action == self).unwrap().keys
+    }
+    pub fn command(self) -> &'static str {
+        self.shortcuts()
+            .split_whitespace()
+            .find(|k| k.starts_with(':'))
+            .unwrap_or("")
+    }
+    pub fn key(self) -> &'static str {
+        self.shortcuts()
+            .split_whitespace()
+            .find(|k| k.len() == 1)
+            .unwrap_or("")
+    }
+    pub fn scale_delta(key: KeyCode) -> Option<i8> {
+        let KeyCode::Char(c) = key else { return None };
+        Self::Scale
+            .shortcuts()
+            .split_whitespace()
+            .zip([-10, 10])
+            .find_map(|(k, by)| k.starts_with(c).then_some(by))
+    }
+}
+
 /// Which of the names match what was typed, best first.
 pub fn find(text: &str, names: impl Iterator<Item = String>) -> Vec<usize> {
     let pattern = Pattern::parse(text.trim(), CaseMatching::Ignore, Normalization::Smart);
@@ -122,12 +150,11 @@ pub fn find(text: &str, names: impl Iterator<Item = String>) -> Vec<usize> {
 
 /// Where a key moves the cursor in a list of `n`, around its ends. `None` for other keys.
 pub fn moved(key: KeyEvent, at: Option<usize>, n: usize) -> Option<usize> {
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let down = match key.code {
-        KeyCode::Down | KeyCode::Tab => true,
-        KeyCode::Up | KeyCode::BackTab => false,
-        KeyCode::Char('n' | 'j') if control => true,
-        KeyCode::Char('p' | 'k') if control => false,
+        keys::PICK_DOWN | keys::NEXT => true,
+        keys::PICK_UP | keys::PREV => false,
+        _ if PICK_N.matches(key) || PICK_J.matches(key) => true,
+        _ if PICK_P.matches(key) || PICK_K.matches(key) => false,
         _ => return None,
     };
     let last = n.saturating_sub(1);
@@ -208,17 +235,16 @@ impl Palette {
     }
 
     pub fn press(&mut self, key: KeyEvent) -> Pressed {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let matches = self.matches();
         if let Some(at) = moved(key, self.at, matches.len()) {
             self.at = (!matches.is_empty()).then_some(at);
             return Pressed::Stay;
         }
         match key.code {
-            KeyCode::Esc => return Pressed::Close,
-            KeyCode::Char('c') if control => return Pressed::Close,
+            keys::BACK => return Pressed::Close,
+            _ if STOP.matches(key) => return Pressed::Close,
             KeyCode::Backspace if self.input.value().is_empty() => return Pressed::Close,
-            KeyCode::Enter => return self.enter(&matches),
+            keys::OPEN => return self.enter(&matches),
             _ => {
                 type_into(&mut self.input, key);
                 let some = !self.input.value().trim().is_empty() && !self.matches().is_empty();
@@ -238,10 +264,10 @@ impl Palette {
     }
 
     pub fn draw(&self, buf: &mut Buffer, area: Rect) {
-        let keys = "↑/↓ pick · Enter run · Esc back";
+        let keys = format!("{PICK_UP}/{PICK_DOWN} pick · {OPEN} run · {BACK} back");
         let matches = self.matches();
         let height = self.list.len() as u16 + 4;
-        let inner = sheet::frame(buf, area, ("Command", keys), height);
+        let inner = sheet::frame(buf, area, ("Command", &keys), height);
         let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
         if inner.height == 0 {
             return;
@@ -301,7 +327,7 @@ impl Help {
         .collect()
     }
     pub fn press(&mut self, key: KeyEvent) -> bool {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
+        if matches!(key.code, keys::BACK | keys::OPEN | keys::HELP) {
             return false;
         }
         if let Some(at) = moved(key, Some(self.at), self.entries().len()) {
@@ -321,11 +347,14 @@ impl Help {
         if rows.is_empty() {
             rows.push(sheet::Row::new("No matching shortcuts"))
         }
-        let title = format!("Help · ? {}_", self.filter.value());
+        let title = format!("Help · {HELP} {}_", self.filter.value());
         sheet::draw(
             buf,
             area,
-            (&title, "Type to filter · ↑/↓ scroll · Esc back"),
+            (
+                &title,
+                &format!("Type to filter · {PICK_UP}/{PICK_DOWN} scroll · {BACK} back"),
+            ),
             &rows,
             self.at,
             true,
@@ -336,6 +365,37 @@ impl Help {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::crossterm::event::KeyModifiers;
+
+    #[test]
+    fn advertised_commands_dispatch_in_the_right_panels() {
+        let mut seen = std::collections::BTreeSet::new();
+        for op in OPERATIONS {
+            for shortcut in op.keys.split_whitespace() {
+                assert!(seen.insert(shortcut));
+                if let Some(cmd) = shortcut.strip_prefix(':') {
+                    assert_eq!(run(true, true, &format!("{cmd}\n")), Ok(op.action));
+                } else {
+                    assert_eq!(shortcut.chars().count(), 1);
+                    for (days, plan) in [(true, true), (false, true), (false, false)] {
+                        let available = match op.needs {
+                            Needs::Workout => days,
+                            Needs::Plan => plan,
+                            Needs::Nothing => true,
+                        };
+                        assert_eq!(
+                            Palette::binding(days, plan, shortcut.chars().next().unwrap()),
+                            available.then_some(op.action)
+                        );
+                    }
+                }
+            }
+        }
+        let entries = Help::default().entries();
+        for key in ["gg/G", "Ctrl-J", "Ctrl-F", "Ctrl-R", "Shift-Tab", "PgDn"] {
+            assert!(entries.iter().any(|(_, keys)| keys.contains(key)), "{key}");
+        }
+    }
 
     fn run(days: bool, plan: bool, keys: &str) -> Result<Action, String> {
         let mut palette = Palette::new(days, plan);

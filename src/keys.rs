@@ -17,35 +17,83 @@ pub enum Scope {
     Picker,
     Quit,
     Recovery,
+    Scale,
+    Progress,
+    Text,
+    Library,
+    Week,
+    Move,
 }
 use Scope::*;
 struct Binding {
     scope: Scope,
-    codes: &'static [KeyCode],
+    codes: &'static [Shortcut],
     description: &'static str,
     hint: &'static str,
-    control: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Shortcut(KeyCode, bool);
+impl Shortcut {
+    pub fn matches(self, key: ratatui::crossterm::event::KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyModifiers;
+        self.0 == key.code
+            && self.1 == key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
+    }
+}
+impl std::fmt::Display for Shortcut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Char(c) if self.1 => write!(f, "Ctrl-{}", c.to_ascii_uppercase()),
+            Char(' ') => f.write_str("Space"),
+            Char(c) => write!(f, "{c}"),
+            BackTab => f.write_str("Shift-Tab"),
+            KeyCode::PageUp => f.write_str("PgUp"),
+            KeyCode::PageDown => f.write_str("PgDn"),
+            KeyCode::Up => f.write_str("↑"),
+            KeyCode::Down => f.write_str("↓"),
+            k => write!(f, "{k:?}"),
+        }
+    }
+}
+
+pub const H: char = 'h';
+pub const J: char = 'j';
+pub const K: char = 'k';
+pub const L: char = 'l';
+pub const SHIFT_H: char = 'H';
+pub const SHIFT_L: char = 'L';
 
 macro_rules! shortcuts {
     ($($scope:ident [$($key:ident = $code:expr),+] $description:literal $hint:literal $($modifier:ident)?;)*) => {
         $($(pub const $key: KeyCode = $code;)+)*
+        pub mod labels {
+            $(shortcuts!(@labels [$($key),+] shortcuts!(@control $($modifier)?));)*
+        }
         const ALL: &[Binding] = &[
             $(Binding {
                 scope: $scope,
-                codes: &[$($key),+],
+                codes: &[$(labels::$key),+],
                 description: $description,
                 hint: $hint,
-                control: shortcuts!(@control $($modifier)?),
             },)*
         ];
+    };
+    (@labels [$($key:ident),+] $ctrl:expr) => {
+        $(pub const $key:super::Shortcut = super::Shortcut(super::$key,$ctrl);)+
     };
     (@control Ctrl) => { true };
     (@control) => { false };
 }
 
 shortcuts! {
+    Navigation [LEFT = Char(H), ROW_DOWN = Char(J), ROW_UP = Char(K), RIGHT = Char(L)] "move (or arrow keys)" "";
+    Navigation [EARLIER = Char(SHIFT_H), LATER = Char(SHIFT_L)] "change week" "";
     Navigation [NEXT = Tab, PREV = BackTab] "switch panels" "";
+    Navigation [STOP = Char('c')] "cancel or quit" "" Ctrl;
     Navigation [PAGE_DOWN = Char('d'), PAGE_UP = Char('u')] "scroll half a page" "" Ctrl;
     Navigation [OPEN = Enter, BACK = Esc] "open or zoom / back" "";
     Dashboard [REFRESH = Char('R'), REFRESH_ALT = Char('r')] "refresh" "";
@@ -59,11 +107,11 @@ shortcuts! {
     Plan [REPEAT = Char('.')] "repeat last change" "";
     Plan [UNDO = Char('u')] "undo" "";
     Plan [REDO = Char('r')] "redo after undo" "" Ctrl;
-    Step [INCREASE = Char('+'), DECREASE = Char('-')] "adjust by count, e.g. 3+" "adjust";
+    Step [INCREASE = Char('+'), DECREASE = Char('-')] "adjust by count" "adjust";
     Step [TYPE = Char('i')] "type value" "type";
     Step [NAME = Char('n')] "rename workout" "";
     Step [VISUAL = Char('v')] "select steps" "select";
-    Step [GROUP = Char('r')] "repeat selection, e.g. 3r" "repeat";
+    Step [GROUP = Char('r')] "repeat selection by count" "repeat";
     Step [ADD = Char('a'), ABOVE = Char('A')] "add below / above" "";
     Step [YANK = Char('y'), PASTE = Char('p'), DELETE = Char('d')] "copy / paste / delete" "";
     Step [DOWN = Char('J'), UP = Char('K')] "reorder down / up" "";
@@ -75,8 +123,10 @@ shortcuts! {
     Run [REPS = Char('i')] "compare reps" "reps";
     Run [TARGETS = Char('t')] "toggle pace targets" "plan";
     Run [MATCH = Char('m')] "correct lap matches" "";
-    Match [REP_NEXT = Char('j'), REP_PREV = Char('k')] "select rep" "rep";
-    Match [LAP_PREV = Char('h'), LAP_NEXT = Char('l')] "choose recorded lap" "lap";
+    Run [START = Char('0'), END = Char('$'), START_ALT = Char('g'), END_ALT = Char('G')] "start / end" "";
+    Run [HOME_KEY = KeyCode::Home, END_KEY = KeyCode::End] "start / end" "";
+    Match [REP_NEXT = ROW_DOWN, REP_PREV = ROW_UP] "select rep" "rep";
+    Match [LAP_PREV = LEFT, LAP_NEXT = RIGHT] "choose recorded lap" "lap";
     Match [PIN = Char(' ')] "pin current lap" "pin";
     Match [SKIP = Char('d')] "leave rep unmatched" "skip";
     Match [AUTO = Char('a')] "restore automatic match" "auto";
@@ -95,18 +145,26 @@ shortcuts! {
     Recovery [LEAVE = Char('q')] "keep saved and quit" "keep";
     Picker [FILTER = Char('f')] "cycle filter" "" Ctrl;
     Picker [FAVOURITE = Char('*')] "toggle favourite" "";
+    Picker [PREVIEW_UP = KeyCode::PageUp, PREVIEW_DOWN = KeyCode::PageDown] "scroll steps" "";
+    Picker [PICK_DOWN = KeyCode::Down, PICK_UP = KeyCode::Up] "navigate list" "";
+    Picker [PICK_J = ROW_DOWN, PICK_K = ROW_UP, PICK_N = Char('n'), PICK_P = Char('p')] "navigate list" "" Ctrl;
+    Library [REPLACE = Char('r'), BOTH = Char('k')] "replace template / keep both" "";
+    Text [WORD = Char('w'), CLEAR = Char('u')] "delete word / line" "" Ctrl;
+    Text [HOME = Char('a'), TAIL = Char('e')] "start / end of input" "" Ctrl;
+    Step [FIRST = Char('g'), LAST = Char('G')] "first (press twice) / last step" "";
+    Step [PLUS_ALT = Char('='), MINUS_ALT = Char('_')] "alternate increase / decrease" "";
+    Scale [FLIP = Char('s'), FLIP_ALL = Char('S')] "toggle reps or duration / all workouts" "";
+    Scale [INCLUDE = Char(' ')] "include or exclude workout" "";
 }
+
 impl Binding {
     fn keys(&self) -> String {
+        if self.codes == [labels::FIRST, labels::LAST] {
+            return format!("{0}{0}/{1}", labels::FIRST, labels::LAST);
+        }
         self.codes
             .iter()
-            .map(|k| match k {
-                Char(c) if self.control => format!("Ctrl-{}", c.to_ascii_uppercase()),
-                Char(' ') => "Space".into(),
-                Char(c) => c.to_string(),
-                BackTab => "Shift-Tab".into(),
-                _ => format!("{k:?}"),
-            })
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("/")
     }
@@ -119,32 +177,67 @@ pub fn hints(scope: Scope) -> String {
         .join(" · ")
 }
 
+// Actions shared between contexts keep the same key and modifier.
+fn shared() -> impl Iterator<Item = (Scope, &'static str, String)> {
+    use labels::*;
+    [
+        (
+            Step,
+            "rows / fields",
+            format!("{ROW_DOWN}/{ROW_UP} {LEFT}/{RIGHT}"),
+        ),
+        (
+            Step,
+            "undo / redo / repeat change",
+            format!("{UNDO} / {REDO} / {REPEAT}"),
+        ),
+        (Step, "keep / cancel", format!("{OPEN} / {BACK}")),
+        (
+            Run,
+            "cursor / jump ten",
+            format!("{LEFT}/{RIGHT} {EARLIER}/{LATER}"),
+        ),
+        (
+            Run,
+            "select lap / switch session",
+            format!("{ROW_DOWN}/{ROW_UP} {NEXT}/{PREV}"),
+        ),
+        (
+            Picker,
+            "change source / add template",
+            format!("{NEXT}/{PREV} {OPEN}"),
+        ),
+        (
+            Progress,
+            "adjust workout / exclude",
+            format!("{INCREASE}/{DECREASE} {INCLUDE}"),
+        ),
+        (Scale, "adjust by 5%", format!("{INCREASE}/{DECREASE}")),
+        (
+            Week,
+            "choose week / apply / cancel",
+            format!("{ROW_DOWN}/{ROW_UP} {OPEN}/{BACK}"),
+        ),
+        (
+            Move,
+            "carry / drop / cancel",
+            format!("{LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} {OPEN}/{BACK}"),
+        ),
+    ]
+    .into_iter()
+}
 pub fn entries() -> impl Iterator<Item = (String, String)> {
     ALL.iter()
-        .map(|b| (format!("{:?} · {}", b.scope, b.description), b.keys()))
-        .chain(
-            [
-                ("Navigation · move / change weeks", "hjkl / H L"),
-                ("Step · rows / fields / first / last", "j k / h l / gg / G"),
-                ("Step · undo / redo / repeat change", "u / Ctrl-R / ."),
-                ("Step · keep / cancel", "Enter / Esc"),
-                ("Run · cursor / jump / ends", "h l / H L / 0 $"),
-                ("Run · select lap / switch session", "j k / Tab"),
-                (
-                    "Picker · navigate / accept / source",
-                    "Ctrl-J K / Enter / Tab",
-                ),
-            ]
-            .into_iter()
-            .map(|(a, b)| (a.into(), b.into())),
-        )
+        .map(|b| (b.scope, b.description, b.keys()))
+        .chain(shared())
+        .map(|(scope, desc, key)| (format!("{scope:?} · {desc}"), key))
 }
 
 #[test]
 fn no_shortcut_collisions_in_a_scope() {
     for (i, b) in ALL.iter().enumerate() {
         for a in &ALL[..i] {
-            if a.scope == b.scope && a.control == b.control {
+            if a.scope == b.scope {
                 assert!(
                     b.codes.iter().all(|k| !a.codes.contains(k)),
                     "{}",

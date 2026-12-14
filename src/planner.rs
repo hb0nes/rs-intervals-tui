@@ -11,6 +11,7 @@ use ratatui::{
 use tui_input::{Input, InputRequest};
 use uuid::Uuid;
 
+use crate::keys::labels::*;
 use crate::{
     api::Outcome,
     data::{Planned, Report},
@@ -137,10 +138,10 @@ pub fn count(n: usize, noun: &str) -> String {
 /// Arrow keys as the letters that move the same way.
 pub fn letter(code: KeyCode) -> KeyCode {
     match code {
-        KeyCode::Left => KeyCode::Char('h'),
-        KeyCode::Right => KeyCode::Char('l'),
-        KeyCode::Up => KeyCode::Char('k'),
-        KeyCode::Down => KeyCode::Char('j'),
+        KeyCode::Left => keys::LEFT,
+        KeyCode::Right => keys::RIGHT,
+        keys::PICK_UP => keys::ROW_UP,
+        keys::PICK_DOWN => keys::ROW_DOWN,
         other => other,
     }
 }
@@ -149,10 +150,10 @@ pub fn letter(code: KeyCode) -> KeyCode {
 pub fn type_into(input: &mut Input, key: KeyEvent) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let request = match key.code {
-        KeyCode::Char('w') if control => InputRequest::DeletePrevWord,
-        KeyCode::Char('u') if control => InputRequest::DeleteLine,
-        KeyCode::Char('a') if control => InputRequest::GoToStart,
-        KeyCode::Char('e') if control => InputRequest::GoToEnd,
+        _ if WORD.matches(key) => InputRequest::DeletePrevWord,
+        _ if CLEAR.matches(key) => InputRequest::DeleteLine,
+        _ if HOME.matches(key) => InputRequest::GoToStart,
+        _ if TAIL.matches(key) => InputRequest::GoToEnd,
         KeyCode::Char(c) if !control => InputRequest::InsertChar(c),
         KeyCode::Backspace => InputRequest::DeletePrevChar,
         KeyCode::Delete => InputRequest::DeleteNextChar,
@@ -190,10 +191,10 @@ impl View {
     /// Keys that edit the plan; false leaves the key to the dashboard.
     pub fn press_plan(&mut self, code: KeyCode) -> bool {
         let KeyCode::Char(c) = code else {
-            return code == KeyCode::Esc && self.selection.take().is_some();
+            return code == keys::BACK && self.selection.take().is_some();
         };
         if let Some(action) = Palette::binding(self.focus == DAYS, self.focus <= DAYS, c) {
-            if c == '>' {
+            if action == Action::Scale && Action::scale_delta(code) == Some(10) {
                 self.scale(110)
             } else {
                 self.run(action);
@@ -207,9 +208,9 @@ impl View {
             }
 
             _ if self.focus > DAYS => return false,
-            KeyCode::Char('h' | 'j' | 'k' | 'l' | 'H' | 'L') if self.selection.is_some() => {
-                self.extend(c)
-            }
+            KeyCode::Char(
+                keys::H | keys::J | keys::K | keys::L | keys::SHIFT_H | keys::SHIFT_L,
+            ) if self.selection.is_some() => self.extend(c),
             keys::SELECT | keys::WEEKS => {
                 let weeks = code == keys::WEEKS || self.focus != DAYS;
                 self.selection = match self.selection {
@@ -235,17 +236,30 @@ impl View {
     /// Keys for whatever is open over the dashboard; false ends the program.
     pub fn press_mode(&mut self, key: KeyEvent) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let stop = control && key.code == KeyCode::Char('c');
+        let stop = STOP.matches(key);
+        if control
+            && !stop
+            && matches!(
+                self.mode,
+                Mode::Propose(_)
+                    | Mode::Carry(_)
+                    | Mode::Week(_)
+                    | Mode::Review(_)
+                    | Mode::Reverts(..)
+            )
+        {
+            return true;
+        }
         match &mut self.mode {
             Mode::Normal => {}
             Mode::Recover => match key.code {
-                keys::LEAVE | KeyCode::Esc => return false,
+                keys::LEAVE | keys::BACK => return false,
                 keys::DROP if !control => {
                     self.draft = Default::default();
                     self.mode = Mode::Normal;
                     self.redraft();
                 }
-                keys::RESTORE | KeyCode::Enter if !control => {
+                keys::RESTORE | keys::OPEN if !control => {
                     self.mode = Mode::Normal;
                     self.redraft();
                     if let Some(date) = self
@@ -259,7 +273,7 @@ impl View {
                         self.go(day);
                         self.show();
                     }
-                    self.notice = Some("Draft recovered · W review".into());
+                    self.notice = Some(format!("Draft recovered · {} review", Action::Send.key()));
                 }
                 _ => {}
             },
@@ -284,8 +298,8 @@ impl View {
                 }
             },
             Mode::Rename(event, input) => match key.code {
-                _ if key.code == KeyCode::Esc || stop => self.mode = Mode::Normal,
-                KeyCode::Enter => {
+                _ if key.code == keys::BACK || stop => self.mode = Mode::Normal,
+                keys::OPEN => {
                     let name = input.value().trim().to_string();
                     if name.is_empty() {
                         self.notice = Some("The name is empty".into());
@@ -306,31 +320,33 @@ impl View {
             Mode::Save(_) => self.press_save(key),
             Mode::Review(_) => self.press_review(key, stop),
             Mode::Reverts(entries, at) => match key.code {
-                KeyCode::Char('j') | KeyCode::Down => *at = (*at + 1).min(entries.len() - 1),
-                KeyCode::Char('k') | KeyCode::Up => *at = at.saturating_sub(1),
-                KeyCode::Enter => {
+                keys::ROW_DOWN | keys::PICK_DOWN => *at = (*at + 1).min(entries.len() - 1),
+                keys::ROW_UP | keys::PICK_UP => *at = at.saturating_sub(1),
+                keys::OPEN => {
                     let entry = entries.swap_remove(*at);
                     self.mode = Mode::Normal;
                     self.revert(entry);
                 }
-                KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+                keys::BACK | keys::CLOSE => self.mode = Mode::Normal,
                 _ if stop => self.mode = Mode::Normal,
                 _ => {}
             },
             Mode::Carry(_) => match letter(key.code) {
-                KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.carry(c),
-                KeyCode::Enter => self.drop_carried(),
-                KeyCode::Esc | KeyCode::Char('q') => self.put_back(),
+                KeyCode::Char(
+                    c @ (keys::H | keys::J | keys::K | keys::L | keys::SHIFT_H | keys::SHIFT_L),
+                ) => self.carry(c),
+                keys::OPEN => self.drop_carried(),
+                keys::BACK | keys::CLOSE => self.put_back(),
                 _ if stop => self.put_back(),
                 _ => {}
             },
             Mode::Broken(..) => match key.code {
-                KeyCode::Enter => {
+                keys::OPEN => {
                     if let Mode::Broken(writing, _) = std::mem::take(&mut self.mode) {
                         self.writing = Some(*writing);
                     }
                 }
-                _ if key.code == KeyCode::Esc || stop => {
+                _ if key.code == keys::BACK || stop => {
                     if let Mode::Broken(writing, _) = std::mem::take(&mut self.mode)
                         && let Some(steps) = writing.steps
                     {
@@ -382,7 +398,12 @@ impl View {
                     }
                     self.mode = Mode::Steps(Box::new(editor));
                 }
-                None => self.notice = Some("No steps here · E edits the text".into()),
+                None => {
+                    self.notice = Some(format!(
+                        "No steps here · {} edits the text",
+                        Action::Text.key()
+                    ))
+                }
             }
         }
     }
@@ -475,11 +496,15 @@ impl View {
 
     /// Days a movement key stands for in the panel the cursor is in.
     fn stride(&self, c: char, weeks: bool) -> i64 {
-        let sign = if matches!(c, 'h' | 'k' | 'H') { -1 } else { 1 };
+        let sign = if matches!(c, keys::H | keys::K | keys::SHIFT_H) {
+            -1
+        } else {
+            1
+        };
         let days = match c {
             _ if weeks || self.focus != DAYS => 7,
-            'H' | 'L' => 7,
-            'j' | 'k' if self.settings.cards => self.columns.clamp(1, 7) as i64,
+            keys::SHIFT_H | keys::SHIFT_L => 7,
+            keys::J | keys::K if self.settings.cards => self.columns.clamp(1, 7) as i64,
             _ => 1,
         };
         sign * days
@@ -680,7 +705,7 @@ impl View {
         self.redraft();
         self.seek(first);
         self.notice = Some(format!(
-            "Moved {} · u undo",
+            "Moved {} · {UNDO} undo",
             count(carry.events.len(), "workout")
         ));
     }
@@ -806,8 +831,8 @@ impl View {
                     review.folds.open.insert(k);
                 }
             }
-            KeyCode::Char('j') | KeyCode::Down => review.at = (review.at + 1).min(rows.len() - 1),
-            KeyCode::Char('k') | KeyCode::Up => review.at = review.at.saturating_sub(1),
+            keys::ROW_DOWN | keys::PICK_DOWN => review.at = (review.at + 1).min(rows.len() - 1),
+            keys::ROW_UP | keys::PICK_UP => review.at = review.at.saturating_sub(1),
             keys::OURS | keys::THEIRS if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let ours = key.code == keys::OURS;
                 let key = rows.get(review.at).and_then(|r| r.0);
@@ -856,7 +881,7 @@ impl View {
                 }
                 _ => {}
             },
-            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            keys::BACK | keys::CLOSE => self.mode = Mode::Normal,
             _ if stop => self.mode = Mode::Normal,
             _ => {}
         }
@@ -918,6 +943,8 @@ impl View {
             self.redraft();
             self.refresh = Refresh::Requested;
         }
+        let revert = Action::Revert.command();
+        let write = Action::Send.command();
         let error = sent.outcome.error.or_else(|| {
             (!self.draft.changes.is_empty() || done.len() != total)
                 .then(|| "Missing confirmation from Intervals.icu".into())
@@ -925,17 +952,17 @@ impl View {
         let mut notice = match error {
             None if leave && sent.journal.is_none() => return false,
             None => format!(
-                "Sent {} · :revert undoes {}",
+                "Sent {} · {revert} undoes {}",
                 count(total, "change"),
                 if total == 1 { "it" } else { "them" }
             ),
             Some(err) => format!(
-                "Sent {} of {total} · {err} · the rest is still in your draft · :w retries",
+                "Sent {} of {total} · {err} · the rest is still in your draft · {write} retries",
                 done.len()
             ),
         };
         if let Some(err) = sent.journal {
-            notice += &format!(" · couldn't write the journal, so :revert won't list this: {err}");
+            notice += &format!(" · couldn't write the journal, so {revert} won't list this: {err}");
         }
         self.notice = Some(notice);
         true
@@ -990,7 +1017,10 @@ impl View {
                 self.go(day);
                 self.show();
             }
-            self.notice = Some("Loaded as a draft · :w sends it · u drops it".into());
+            self.notice = Some(format!(
+                "Loaded as a draft · {} sends it · {UNDO} drops it",
+                Action::Send.command()
+            ));
         }
     }
 
@@ -1019,7 +1049,10 @@ impl View {
         let single = self.focus == DAYS && self.selection.is_none();
         match (open, locked) {
             (0, 0) => Some("No planned workout here".into()),
-            (0, 1) if single => Some("Already run, so it's locked · y still copies it".into()),
+            (0, 1) if single => Some(format!(
+                "Already run, so it's locked · {} still copies it",
+                Action::Yank.key()
+            )),
             (_, 0) => None,
             (_, 1) => Some("1 already run, left as it is".into()),
             (_, n) => Some(format!("{n} already run, left as they are")),
@@ -1034,7 +1067,7 @@ impl View {
         }
         if self.notice.is_none() {
             self.notice = Some(format!(
-                "Deleted {} · u undo",
+                "Deleted {} · {UNDO} undo",
                 if keys.len() == 1 {
                     self.name(keys[0])
                 } else {
@@ -1083,14 +1116,11 @@ impl View {
         };
         self.redraft();
         self.return_to(at);
-        self.notice = Some(
-            if undo {
-                "Undone · Ctrl-R redo"
-            } else {
-                "Redone · u undo"
-            }
-            .into(),
-        );
+        self.notice = Some(if undo {
+            format!("Undone · {REDO} redo")
+        } else {
+            format!("Redone · {UNDO} undo")
+        });
         self.selection = None;
     }
 
@@ -1132,9 +1162,9 @@ impl View {
             .join(" ");
         if changes > 0 && !matches!(self.mode, Mode::Quit) {
             let hint = if matches!(self.mode, Mode::Normal) {
-                " · W review · u undo"
+                format!(" · {} review · {UNDO} undo", Action::Send.key())
             } else {
-                ""
+                String::new()
             };
             lines.push(Line::from(vec![
                 if matches!(self.mode, Mode::Review(_)) {
@@ -1169,7 +1199,7 @@ impl View {
                 ];
                 spans.push(Span::raw(match &self.notice {
                     Some(notice) => format!(" {notice}"),
-                    None => " hjkl HL carry · Enter drop · Esc put back".into(),
+                    None => format!(" {LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} {EARLIER}{LATER} carry · {OPEN} drop · {BACK} put back"),
                 }));
                 lines.push(Line::from(spans));
             }
@@ -1179,7 +1209,7 @@ impl View {
             })),
             Mode::Broken(_, problem) => lines.push(Line::from(vec![
                 bold(format!(" {problem} ")),
-                Span::raw(" Enter edit again · Esc drop the edit"),
+                Span::raw(format!(" {OPEN} edit again · {BACK} drop the edit")),
             ])),
             Mode::Quit => lines.push(Line::from(vec![
                 ui::badge("QUIT", HARD),
@@ -1189,7 +1219,10 @@ impl View {
             Mode::Rename(_, input) => {
                 let mut spans = vec![ui::badge("NAME", ui::PLAN), Span::raw(" ")];
                 spans.extend(field(input));
-                let hint = self.notice.as_deref().unwrap_or("Enter rename · Esc back");
+                let hint = self
+                    .notice
+                    .clone()
+                    .unwrap_or_else(|| format!("{OPEN} rename · {BACK} back"));
                 spans.push(Span::styled(format!("  {hint}"), MUTED));
                 lines.push(Line::from(spans));
             }
@@ -1226,7 +1259,12 @@ impl View {
                 ),
                 Style::new().fg(ui::FATIGUE).bold(),
             ),
-            Span::raw(" y yank · d delete · m move · Esc"),
+            Span::raw(format!(
+                " {} yank · {} delete · {} move · {BACK}",
+                Action::Yank.key(),
+                Action::Delete.key(),
+                Action::Move.key()
+            )),
         ])
     }
 
@@ -1280,8 +1318,9 @@ impl View {
                         .right(count(entry.changes.len(), "change"))
                     })
                     .collect();
-                let keys = "Enter load as a draft · j/k move · Esc back";
-                sheet::draw(buf, area, ("Take back", keys), &rows, *at, true);
+                let keys =
+                    format!("{OPEN} load as a draft · {ROW_DOWN}/{ROW_UP} move · {BACK} back");
+                sheet::draw(buf, area, ("Take back", &keys), &rows, *at, true);
             }
             _ => {}
         }
@@ -1310,21 +1349,23 @@ impl View {
             (_, Some((done, total))) => {
                 format!("Sending {} of {total}…", (done + 1).min(total))
             }
-            (Check::Waiting, _) => "Checking what changed on Intervals.icu… · Esc back".into(),
+            (Check::Waiting, _) => format!("Checking what changed on Intervals.icu… · {BACK} back"),
             (Check::Failed(err), _) => {
                 rows.push(Row::default());
                 rows.push(sheet::warning(err, HARD));
-                "Enter try again · Esc back".into()
+                format!("{OPEN} try again · {BACK} back")
             }
             _ if !review.conflicts.is_empty() => {
                 rows.push(Row::default());
                 rows.push(sheet::warning("Changed on Intervals.icu too", HARD));
                 if already_deleted {
-                    "Already deleted · t dismiss change · Esc back".into()
+                    format!("Already deleted · {THEIRS} dismiss change · {BACK} back")
                 } else if list_locked {
-                    "Completed · t keep server version · Esc back".into()
+                    format!("Completed · {THEIRS} keep server version · {BACK} back")
                 } else {
-                    "o keep yours · t take theirs · j/k move · Esc back".into()
+                    format!(
+                        "{OURS} keep yours · {THEIRS} take theirs · {ROW_DOWN}/{ROW_UP} move · {BACK} back"
+                    )
                 }
             }
             _ => {
@@ -1334,7 +1375,7 @@ impl View {
                 } else {
                     hints
                 };
-                format!("{hints} · j/k scroll · Esc back")
+                format!("{hints} · {ROW_DOWN}/{ROW_UP} scroll · {BACK} back")
             }
         };
         // What went wrong has to be seen, wherever the list is scrolled to.
