@@ -120,43 +120,161 @@ pub fn monday(c: &Change) -> NaiveDate {
     let date = c.base.as_ref().or(c.now.as_ref()).unwrap().day();
     date - Days::new(u64::from(date.weekday().num_days_from_monday()))
 }
+// Keep numbers intact, so a change from 99 to 100 lights the whole value.
+fn tokens(s: &str) -> Vec<&str> {
+    let mut parts = vec![];
+    let mut start = 0;
+    let mut previous = None;
+    for (i, c) in s.char_indices() {
+        let kind = if c.is_ascii_digit() {
+            1
+        } else if c.is_alphabetic() {
+            2
+        } else {
+            0
+        };
+        if i > 0 && (kind == 0 || previous != Some(kind)) {
+            parts.push(&s[start..i]);
+            start = i;
+        }
+        previous = Some(kind);
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+// Align tokens across insertions too. Bound the table for long imported notes.
+fn diff(text: &str, other: &str, color: Color) -> Vec<Span<'static>> {
+    let (a, b) = (tokens(text), tokens(other));
+    let mut changed = vec![true; a.len()];
+    let width = b.len() + 1;
+    if (a.len() + 1).saturating_mul(width) <= 500_000 {
+        let mut common = vec![0usize; (a.len() + 1) * width];
+        for (i, x) in a.iter().enumerate() {
+            for (j, y) in b.iter().enumerate() {
+                let at = i * width + j;
+                common[at + width + 1] = if x == y {
+                    common[at] + 1
+                } else {
+                    common[at + 1].max(common[at + width])
+                };
+            }
+        }
+        let (mut i, mut j) = (a.len(), b.len());
+        while i > 0 && j > 0 {
+            if a[i - 1] == b[j - 1] {
+                i -= 1;
+                j -= 1;
+                changed[i] = false;
+            } else if common[(i - 1) * width + j] > common[i * width + j - 1] {
+                i -= 1;
+            } else {
+                j -= 1;
+            }
+        }
+    } else {
+        for (i, word) in a.iter().enumerate() {
+            changed[i] = b.get(i) != Some(word);
+        }
+    }
+    a.into_iter()
+        .zip(changed)
+        .map(|(word, lit)| {
+            let style = if lit && !word.trim().is_empty() {
+                Style::new().fg(color).bold().underlined()
+            } else {
+                Style::new().fg(MUTED)
+            };
+            Span::styled(word.to_owned(), style)
+        })
+        .collect()
+}
+
 fn details(c: &Change, server: Option<&PlanEvent>) -> Vec<Row> {
     let mut rows = vec![];
-    let mut add = |side: &str, e: &PlanEvent, color| {
+    let heading = |e: &PlanEvent| format!("{}  {}", e.start.format("%a %m-%d %H:%M"), e.name);
+    let mut add = |side: &str, e: &PlanEvent, other: Option<&PlanEvent>, color| {
         let hard = clock(e.metrics.zones[2..].iter().sum());
-        rows.push(
-            Row::new(Line::styled(
-                format!(
-                    "  {side} · {}  {}",
-                    e.start.format("%a %m-%d %H:%M"),
-                    e.name
-                ),
-                color,
-            ))
-            .right(format!("{hard} hard")),
-        );
-        for l in e.description.lines().filter(|l| !l.trim().is_empty()) {
-            let chars = l.chars().collect::<Vec<_>>();
-            for chunk in chars.chunks(64) {
-                rows.push(Row::new(Line::styled(
-                    format!("    {}", chunk.iter().collect::<String>()),
-                    MUTED,
-                )));
+        let mut spans = vec![Span::styled(
+            format!("  {side} · "),
+            Style::new().fg(color).bold(),
+        )];
+        spans.extend(diff(
+            &heading(e),
+            &other.map(heading).unwrap_or_default(),
+            color,
+        ));
+        rows.push(Row::new(Line::from(spans)).right(format!("{hard} hard")));
+        let mut line = Line::raw("    ");
+        let other = other.map_or("", |o| o.description.as_str());
+        for token in diff(&e.description, other, color) {
+            for ch in token.content.chars() {
+                if ch == '\n' || line.width() >= 68 {
+                    if line.width() > 4 {
+                        rows.push(Row::new(line));
+                    }
+                    line = Line::raw("    ");
+                }
+                if ch == '\r' || ch == '\n' {
+                    continue;
+                }
+                let last = line.spans.last_mut().unwrap();
+                if last.style == token.style {
+                    last.content.to_mut().push(ch);
+                } else {
+                    line.spans.push(Span::styled(ch.to_string(), token.style));
+                }
             }
+        }
+        if line.width() > 4 {
+            rows.push(Row::new(line));
         }
     };
     if let Some(before) = &c.base {
-        add("Before", before, PLAN)
+        add("Before", before, c.now.as_ref(), PLAN)
     }
     if let Some(e) = server {
-        add("Server", e, ORANGE)
+        add("Server", e, c.now.as_ref(), ORANGE)
     }
     if let Some(after) = &c.now {
-        add("Draft", after, EASY)
+        add("Draft", after, server.or(c.base.as_ref()), EASY)
     } else {
         rows.push(warning("  Draft · delete workout", HARD))
     }
     rows
+}
+
+#[test]
+fn review_highlights_editable_values_and_preserves_unchanged_lines() {
+    let old = "2x\n- 12m 94-96% Pace\n- 30s recovery";
+    let new = "3x\n- 10m 94-98% Pace\n- 1m easy\n- 30s recovery";
+    let spans = diff(new, old, EASY);
+    let bright = spans
+        .iter()
+        .filter(|s| s.style.fg == Some(EASY))
+        .map(|s| s.content.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(bright, ["3", "10", "98", "-", "1", "m", "easy"]);
+    let mut a = crate::draft::tests::event(1, 1, "Easy 99m");
+    a.description = old.into();
+    let mut b = crate::draft::tests::event(1, 2, "Easy 100m");
+    b.description = new.into();
+    let rows = details(
+        &Change {
+            base: Some(a),
+            now: Some(b),
+        },
+        None,
+    );
+    assert!(rows.iter().any(|row| {
+        row.left
+            .spans
+            .iter()
+            .any(|s| s.content == "100" && s.style.fg == Some(EASY))
+    }));
+    assert!(rows.iter().any(|r| r.left.to_string().contains("94-98%")));
 }
 /// The draft as a list of changes by day, with what it does to each week below.
 pub fn review(
