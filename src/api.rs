@@ -124,7 +124,12 @@ impl Api {
         zones: &Zones,
     ) -> Result<BTreeMap<PlanKey, Option<PlanEvent>>> {
         let bases: Vec<&PlanEvent> = changes.values().filter_map(|c| c.base.as_ref()).collect();
-        let days = || bases.iter().map(|b| b.day());
+        let days = || {
+            changes
+                .values()
+                .filter_map(|c| c.base.as_ref().or(c.now.as_ref()))
+                .map(PlanEvent::day)
+        };
         let (Some(first), Some(last)) = (days().min(), days().max()) else {
             return Ok(BTreeMap::new());
         };
@@ -134,6 +139,12 @@ impl Api {
         let mut there = BTreeMap::new();
         for mut event in events {
             let event = zones.plan_event(&mut event)?;
+            ensure!(
+                !event
+                    .uid
+                    .is_some_and(|id| changes.contains_key(&PlanKey::New(id))),
+                "Workout already created · Esc then R to reconcile before sending"
+            );
             there.insert(event.key, event);
         }
         let mut out = BTreeMap::new();
@@ -593,7 +604,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             log.lock().unwrap()[0].0,
-            "GET events?oldest=2026-12-04&newest=2026-12-05&category=WORKOUT"
+            "GET events?oldest=2026-12-04&newest=2026-12-07&category=WORKOUT"
         );
         let (api, _) = stub(|request, _| match request {
             r if r.starts_with("GET events?") => (200, json!([])),
@@ -606,6 +617,20 @@ pub(crate) mod tests {
             "both gone, but one was to be deleted anyway"
         );
         assert!(found[&PlanKey::Sent(2)].is_none());
+    }
+    #[test]
+    fn lost_create_response_requires_refresh_before_upsert() {
+        let (mut changes, id) = changes();
+        changes.retain(|k, _| *k == PlanKey::New(id));
+        let (api, log) = stub(move |_, _| {
+            let mut e = raw(9, 7, "Already created", "b");
+            e["external_id"] = json!(id);
+            e["paired_activity_id"] = json!("i99");
+            (200, json!([e]))
+        });
+        let result = api.send_checked(&changes, &Zones::default(), |_| {});
+        assert!(result.error.unwrap().contains("reconcile"));
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
     #[test]
     fn final_check_stops_writes_if_a_run_was_paired_after_review() {

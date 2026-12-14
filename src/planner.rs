@@ -259,6 +259,7 @@ impl View {
                 _ => {}
             },
             Mode::Quit => match key.code {
+                KeyCode::Char('s') if !control => return false,
                 KeyCode::Char('d') if !control => return false,
                 _ if stop => self.mode = Mode::Normal,
                 KeyCode::Char('w') => self.review(true),
@@ -1075,7 +1076,9 @@ impl View {
         if matches!(self.mode, Mode::Recover) {
             return (
                 vec![Line::from(bold(format!(
-                    " Recover draft ({changes} unsent) · r restore · d discard · q leave saved"
+                    " Draft {changes} unsent · {} undo · {} redo · r restore · d discard · q keep",
+                    self.draft.history().0,
+                    self.draft.history().1
                 )))],
                 false,
             );
@@ -1137,7 +1140,7 @@ impl View {
             ])),
             Mode::Quit => lines.push(Line::from(vec![
                 bold(format!(" {} ", count(changes, "unsent change"))),
-                Span::raw(" w send · d discard · Esc stay"),
+                Span::raw(" w send · s save locally · d discard · Esc stay"),
             ])),
             Mode::Rename(_, input) => {
                 let mut spans = vec![bold(" Name  ".into())];

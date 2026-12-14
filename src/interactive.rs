@@ -797,11 +797,11 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                 crate::recovery::Checkpoint::open(p.parent().unwrap().into(), &view.base.athlete)
             }) {
             Ok((file, changes)) => {
-                view.draft.changes = changes;
+                view.draft = changes;
                 view.draft.settle(&view.base.events, |date| {
                     view.base.day_index(date).is_some()
                 });
-                if !view.draft.changes.is_empty() {
+                if view.draft.recoverable() {
                     view.mode = Mode::Recover;
                 }
                 Some(file)
@@ -855,7 +855,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     Message::Sent(sent) => {
                         if !view.sent(sent) {
                             if let Some(file) = &mut checkpoint {
-                                file.store(&view.draft.changes)?;
+                                file.store(&view.draft)?;
                             }
                             return Ok(());
                         }
@@ -865,7 +865,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
             if dirty {
                 if let Some(file) = &mut checkpoint
                     && !matches!(view.mode, Mode::Recover)
-                    && let Err(e) = file.store(&view.draft.changes)
+                    && let Err(e) = file.store(&view.draft)
                 {
                     view.notice = Some(format!("Draft checkpoint failed · {e}"));
                 }
@@ -880,7 +880,18 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     let opening = view.detail.is_none();
                     let before = view.settings;
                     if !view.press(key) {
-                        if !matches!(view.mode, Mode::Recover)
+                        if matches!(view.mode, Mode::Quit) && key.code == KeyCode::Char('s') {
+                            if let Err(e) = checkpoint
+                                .as_mut()
+                                .ok_or_else(|| io::Error::other("recovery unavailable"))
+                                .and_then(|f| f.store(&view.draft))
+                            {
+                                view.mode = Mode::Normal;
+                                view.notice = Some(format!("Could not save draft · {e}"));
+                                dirty = true;
+                                continue;
+                            }
+                        } else if !matches!(view.mode, Mode::Recover)
                             && let Some(file) = &mut checkpoint
                         {
                             file.store(&Default::default())?;

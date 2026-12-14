@@ -1,5 +1,5 @@
 //! Atomic, per-athlete checkpoints of accepted draft operations.
-use crate::draft::{Change, Changes};
+use crate::draft::{Draft, entries};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -9,10 +9,10 @@ use std::{
 pub struct Checkpoint {
     path: PathBuf,
     _lock: File,
-    previous: Vec<u8>,
+    saved: Option<u64>,
 }
 impl Checkpoint {
-    pub fn open(dir: PathBuf, athlete: &str) -> io::Result<(Self, Changes)> {
+    pub fn open(dir: PathBuf, athlete: &str) -> io::Result<(Self, Draft)> {
         if athlete.is_empty()
             || !athlete
                 .chars()
@@ -34,40 +34,36 @@ impl Checkpoint {
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e),
         };
-        let mut changes = Changes::new();
-        if !previous.is_empty() {
-            for c in serde_json::from_slice::<Vec<Change>>(&previous)? {
-                let key = c
-                    .shown()
-                    .ok_or_else(|| io::Error::other("empty draft entry"))?
-                    .key;
-                changes.insert(key, c);
-            }
+        let mut draft = Draft::default();
+        if previous.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+            let mut reader = serde_json::Deserializer::from_slice(&previous);
+            draft.changes = entries::deserialize(&mut reader)?;
+            reader.end()?;
+        } else if !previous.is_empty() {
+            draft = serde_json::from_slice(&previous)?;
         }
         Ok((
             Self {
                 path,
                 _lock: lock,
-                previous,
+                saved: (!previous.is_empty()).then_some(0),
             },
-            changes,
+            draft,
         ))
     }
-    pub fn store(&mut self, changes: &Changes) -> io::Result<()> {
-        if changes.is_empty() {
-            if !self.previous.is_empty() {
+    pub fn store(&mut self, draft: &Draft) -> io::Result<()> {
+        if !draft.recoverable() {
+            if self.saved.is_some() {
                 fs::remove_file(&self.path)?;
-                self.previous.clear();
+                self.saved = None;
             }
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec(&changes.values().collect::<Vec<_>>())?;
-        if bytes != self.previous {
+        } else if self.saved != Some(draft.revision) {
+            let bytes = serde_json::to_vec(draft)?;
             let mut f = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
             f.write_all(&bytes)?;
             f.as_file().sync_all()?;
             f.persist(&self.path)?;
-            self.previous = bytes;
+            self.saved = Some(draft.revision);
         }
         Ok(())
     }
@@ -81,20 +77,28 @@ fn checkpoints_lock_isolate_and_clear() {
     let key = PlanKey::New(uuid::Uuid::new_v4());
     let mut e = event(1, 1, "Easy");
     e.key = key;
-    changes.insert(
-        key,
-        Change {
-            base: None,
-            now: Some(e),
-        },
-    );
+    let at = crate::draft::At {
+        date: e.day(),
+        pair: 2,
+    };
+    changes.apply(at, &[], [(key, Some(e))]);
+    changes.undo();
     c.store(&changes).unwrap();
     assert!(open("i1").is_err());
-    assert!(open("i2").unwrap().1.is_empty());
+    assert!(!open("i2").unwrap().1.recoverable());
     drop(c);
-    let (mut c, changes) = open("i1").unwrap();
-    assert!(changes.contains_key(&key));
-    c.store(&Changes::new()).unwrap();
+    let (mut c, mut draft) = open("i1").unwrap();
+    assert_eq!(draft.redo(), Some(at));
+    assert!(draft.changes.contains_key(&key));
+    c.store(&draft).unwrap();
     drop(c);
-    assert!(open("i1").unwrap().1.is_empty());
+    let (mut c, mut draft) = open("i1").unwrap();
+    assert_eq!(draft.undo(), Some(at));
+    c.store(&Draft::default()).unwrap();
+    drop(c);
+    assert!(!open("i1").unwrap().1.recoverable());
+    draft.redo();
+    let old = serde_json::to_vec(&draft.changes.values().collect::<Vec<_>>()).unwrap();
+    fs::write(temp.path().join("draft-i1.json"), old).unwrap();
+    assert!(open("i1").unwrap().1.changes.contains_key(&key));
 }

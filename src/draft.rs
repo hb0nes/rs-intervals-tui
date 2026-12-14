@@ -48,27 +48,57 @@ pub type Changes = BTreeMap<PlanKey, Change>;
 pub type Edit = (PlanKey, Option<PlanEvent>);
 
 /// Where the cursor was: a date outlives a refresh that shifts the weeks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct At {
     pub date: NaiveDate,
     pub pair: usize,
 }
 
 /// `changes` as they were, and the cursor of the edit that replaced them.
-#[derive(Clone)]
+// PlanKey has data-bearing variants, so store the map as a list in JSON.
+pub(crate) mod entries {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(map: &Changes, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map.values())
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Changes, D::Error> {
+        let mut map = Changes::new();
+        for change in Vec::<Change>::deserialize(d)? {
+            let Some(key) = change.shown().map(|e| e.key) else {
+                return Err(serde::de::Error::custom("empty draft entry"));
+            };
+            if change.base.iter().any(|e| e.key != key) || map.insert(key, change).is_some() {
+                return Err(serde::de::Error::custom("inconsistent draft keys"));
+            }
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
+    #[serde(with = "entries")]
     changes: Changes,
     at: At,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(skip)]
+    pub revision: u64,
+    #[serde(with = "entries")]
     pub changes: Changes,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 }
 
 impl Draft {
+    pub fn recoverable(&self) -> bool {
+        !self.changes.is_empty() || !self.undo.is_empty() || !self.redo.is_empty()
+    }
+    pub fn history(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
     /// The workout as drafted; `None` once deleted.
     pub fn event<'a>(&'a self, events: &'a [PlanEvent], key: PlanKey) -> Option<&'a PlanEvent> {
         match self.changes.get(&key) {
@@ -108,6 +138,7 @@ impl Draft {
             }
         }
         if changed {
+            self.revision += 1;
             self.undo.push(Snapshot {
                 changes: before,
                 at,
@@ -119,10 +150,12 @@ impl Draft {
 
     /// Steps back and returns where the undone edit was made.
     pub fn undo(&mut self) -> Option<At> {
+        self.revision += 1;
         Self::step(&mut self.changes, &mut self.undo, &mut self.redo)
     }
 
     pub fn redo(&mut self) -> Option<At> {
+        self.revision += 1;
         Self::step(&mut self.changes, &mut self.redo, &mut self.undo)
     }
 
@@ -138,6 +171,7 @@ impl Draft {
     /// After a refresh: a workout deleted here that is gone there too needs nothing more, and
     /// one whose creation went through while the answer got lost continues under its server id.
     pub fn settle(&mut self, events: &[PlanEvent], loaded: impl Fn(NaiveDate) -> bool) {
+        self.revision += 1;
         for changes in std::iter::once(&mut self.changes).chain(
             self.undo
                 .iter_mut()
@@ -169,6 +203,7 @@ impl Draft {
     /// Drops what has been sent. What came before can no longer be undone here: the server
     /// has it, and the journal takes it back.
     pub fn sent(&mut self, keys: impl Iterator<Item = PlanKey>) {
+        self.revision += 1;
         for key in keys {
             self.changes.remove(&key);
         }
@@ -181,6 +216,11 @@ impl Draft {
         let Some(change) = self.changes.remove(&key) else {
             return;
         };
+        self.revision += 1;
+        // Resolution supersedes this workout's old base in both directions.
+        for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
+            snapshot.changes.remove(&key);
+        }
         let Some(now) = change.now.filter(|_| mine) else {
             // Deleting what they changed still deletes it.
             if let Some(theirs) = theirs.filter(|_| mine) {
@@ -229,6 +269,21 @@ pub(crate) mod tests {
         date: NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
         pair: 1,
     };
+
+    #[test]
+    fn taking_theirs_survives_undo_and_redo_of_other_workouts() {
+        let mut d = Draft::default();
+        let base = event(1, 1, "base");
+        let key = base.key;
+        let events = [base, event(2, 2, "second")];
+        d.apply(AT, &events, [(key, Some(event(1, 2, "mine")))]);
+        d.apply(AT, &events, [(events[1].key, None)]);
+        d.resolve(key, Some(event(1, 1, "theirs")), false);
+        d.undo();
+        assert!(d.changes.is_empty());
+        d.redo();
+        assert!(!d.changes.contains_key(&key));
+    }
 
     #[test]
     fn conflicts_resolve_either_way_and_lost_answers_settle() {
