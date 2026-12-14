@@ -36,6 +36,8 @@ pub enum Mode {
     /// Quitting waits for a decision about unsent changes.
     Quit,
     Recover,
+    Manage(Box<crate::library::manage::Manager>),
+    Batch(Box<crate::batch::Batch>),
     Command(Palette),
     Rename(Box<PlanEvent>, Input),
     Propose(Proposal),
@@ -62,7 +64,7 @@ pub struct Writing {
 }
 
 impl Writing {
-    fn new(event: PlanEvent, steps: Option<Box<Editor>>) -> Self {
+    pub fn new(event: PlanEvent, steps: Option<Box<Editor>>) -> Self {
         let text = event.to_file();
         Self { event, text, steps }
     }
@@ -76,11 +78,11 @@ pub struct Carry {
     from: At,
 }
 
-/// Days from `anchor` to the cursor; whole weeks for `V`.
-#[derive(Clone, Copy)]
+/// A contiguous range or individually marked days.
 pub struct Selection {
     anchor: usize,
     weeks: bool,
+    marked: Option<std::collections::BTreeSet<usize>>,
 }
 
 /// Workouts taken with `y` or `d`, each with its distance in days from `start`.
@@ -122,6 +124,7 @@ pub enum Job {
     Check(Uuid, Changes),
     Send(Changes),
     Save(Box<Saving>),
+    Manage(crate::library::manage::Change),
 }
 
 /// The outcome of a send, and why the journal could not be written, if it couldn't.
@@ -178,6 +181,19 @@ pub fn field(input: &Input) -> Vec<Span<'static>> {
     ]
 }
 
+pub fn draw_input(buf: &mut Buffer, area: Rect, input: &Input) {
+    use ratatui::widgets::{Clear, Paragraph, Widget};
+    if area.is_empty() {
+        return;
+    }
+    Clear.render(area, buf);
+    let offset = input.visual_scroll(area.width.saturating_sub(1) as usize);
+    Paragraph::new(Line::from(field(input)))
+        .style(Style::new().bg(ui::TINT).fg(ui::ACCENT).bold())
+        .scroll((0, offset as u16))
+        .render(area, buf);
+}
+
 impl View {
     /// Ends the program, unless unsent changes need a decision first.
     pub fn quit(&mut self) -> bool {
@@ -212,15 +228,27 @@ impl View {
                 keys::H | keys::J | keys::K | keys::L | keys::SHIFT_H | keys::SHIFT_L,
             ) if self.selection.is_some() => self.extend(c),
             keys::SELECT | keys::WEEKS => {
-                let weeks = code == keys::WEEKS || self.focus != DAYS;
-                self.selection = match self.selection {
-                    Some(s) if s.weeks == weeks => None,
-                    Some(s) => Some(Selection { weeks, ..s }),
-                    None => Some(Selection {
+                let weeks = self.focus != DAYS;
+                let sparse = !weeks && code == keys::WEEKS;
+                self.selection = if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.marked.is_some() == sparse)
+                {
+                    None
+                } else {
+                    Some(Selection {
                         anchor: self.day,
                         weeks,
-                    }),
+                        marked: sparse.then(|| [self.day].into()),
+                    })
                 };
+            }
+            keys::TOGGLE_DAY if self.marked().is_some() => {
+                let marked = self.selection.as_mut().unwrap().marked.as_mut().unwrap();
+                if !marked.insert(self.day) {
+                    marked.remove(&self.day);
+                }
             }
             keys::REPEAT => match self.last {
                 Some(Repeat::Delete) => self.delete(),
@@ -285,6 +313,8 @@ impl View {
                 keys::STAY => self.mode = Mode::Normal,
                 _ => {}
             },
+            Mode::Manage(_) => self.press_manager(key),
+            Mode::Batch(_) => self.press_batch(key),
             Mode::Command(palette) => match palette.press(key) {
                 palette::Pressed::Stay => {}
                 palette::Pressed::Close => self.mode = Mode::Normal,
@@ -383,14 +413,25 @@ impl View {
         true
     }
 
-    fn edit_text(&mut self) {
-        if let Some(event) = self.single() {
-            self.writing = Some(Writing::new(event, None));
+    fn edit_workouts(&mut self, text: bool) {
+        if self.selection.is_some() || self.focus != DAYS {
+            let (keys, locked) = self.targets();
+            let events = keys
+                .iter()
+                .filter_map(|&k| self.planned(k))
+                .collect::<Vec<_>>();
+            if events.is_empty() {
+                self.notice = self.skipped(0, locked.len());
+            } else {
+                self.start_batch(events, locked.len(), text);
+            }
+            return;
         }
-    }
-
-    fn edit_steps(&mut self) {
         if let Some(event) = self.single() {
+            if text {
+                self.writing = Some(Writing::new(event, None));
+                return;
+            }
             match Editor::new(event, self.at(), false) {
                 Some(mut editor) => {
                     if let Some(link) = self.local.linked(&editor.event) {
@@ -457,7 +498,13 @@ impl View {
 
     /// The workout under the cursor, if it can be changed.
     fn single(&mut self) -> Option<PlanEvent> {
-        self.selection = None;
+        if self.selection.is_some() {
+            self.notice = Some(format!(
+                "Use {} to edit the selection or {BACK} for one workout",
+                Action::Text.key()
+            ));
+            return None;
+        }
         let (open, locked) = self.targets();
         self.notice = self.skipped(open.len(), locked.len());
         self.planned(*open.first()?)
@@ -465,6 +512,12 @@ impl View {
 
     /// Takes in what came out of the editor: no text means nothing was changed.
     pub fn written(&mut self, writing: Writing, result: Result<Option<String>, String>) {
+        if matches!(self.mode, Mode::Manage(_)) {
+            return self.template_written(result);
+        }
+        if matches!(self.mode, Mode::Batch(_)) {
+            return self.batch_written(result);
+        }
         let Writing { event, steps, .. } = writing;
         let text = match result {
             Ok(Some(text)) => text,
@@ -478,6 +531,7 @@ impl View {
         let problem = match event.read_file(&text, &self.base.zones) {
             Ok(event) if self.report.day_index(event.day()).is_some() => {
                 let Some(steps) = steps else {
+                    self.selection = None;
                     return self.keep(event);
                 };
                 // Without steps there is no table to go back to.
@@ -511,7 +565,7 @@ impl View {
     }
 
     fn extend(&mut self, c: char) {
-        let weeks = self.selection.is_some_and(|s| s.weeks);
+        let weeks = self.selection.as_ref().is_some_and(|s| s.weeks);
         let day = self.day as i64 + self.stride(c, weeks);
         if let Ok(day) = usize::try_from(day)
             && day < self.report.days.len()
@@ -533,15 +587,24 @@ impl View {
     /// First and last selected day; without a selection the cursor's day, or its week on the
     /// overview.
     pub fn span(&self) -> (usize, usize) {
-        let anchor = self.selection.map_or(self.day, |s| s.anchor);
+        if let Some(set) = self.marked() {
+            return (
+                *set.first().unwrap_or(&self.day),
+                *set.last().unwrap_or(&self.day),
+            );
+        }
+        let anchor = self.selection.as_ref().map_or(self.day, |s| s.anchor);
         let (a, b) = (anchor.min(self.day), anchor.max(self.day));
-        if self.focus != DAYS || self.selection.is_some_and(|s| s.weeks) {
+        if self.focus != DAYS || self.selection.as_ref().is_some_and(|s| s.weeks) {
             (a / 7 * 7, b / 7 * 7 + 6)
         } else {
             (a, b)
         }
     }
 
+    pub fn marked(&self) -> Option<&std::collections::BTreeSet<usize>> {
+        self.selection.as_ref()?.marked.as_ref()
+    }
     fn yank(&mut self) {
         let (open, locked) = self.targets();
         let keys: Vec<PlanKey> = open.into_iter().chain(locked).collect();
@@ -567,7 +630,7 @@ impl View {
         let count = events.len();
         if count > 0 {
             self.register = Some(Register {
-                weeks: self.focus != DAYS || self.selection.is_some_and(|s| s.weeks),
+                weeks: self.focus != DAYS || self.selection.as_ref().is_some_and(|s| s.weeks),
                 start: self.report.date(self.span().0),
                 events,
             });
@@ -599,32 +662,48 @@ impl View {
         } else {
             self.day
         };
-        let shift = self.report.date(start) - register.start;
-        let edits: Vec<Edit> = register
-            .events
+        let mut starts = vec![start];
+        if self.selection.is_some() && self.focus == DAYS {
+            if register.events.iter().any(|e| e.day() != register.start) || register.weeks {
+                self.notice = Some("Yank a single day to paste across selected days".into());
+                return;
+            }
+            let (a, b) = self.span();
+            starts = (a..=b)
+                .filter(|i| self.marked().is_none_or(|m| m.contains(i)))
+                .collect();
+            if starts.is_empty() {
+                self.notice = Some("Mark destinations first".into());
+                return;
+            }
+        }
+        let edits: Vec<Edit> = starts
             .iter()
-            .map(|event| {
-                let key = PlanKey::New(Uuid::new_v4());
-                let start = event.start + shift;
-                (
-                    key,
-                    Some(PlanEvent {
-                        start,
-                        ..copy(event, key)
-                    }),
-                )
+            .flat_map(|&destination| {
+                let shift = self.report.date(destination) - register.start;
+                register.events.iter().map(move |event| {
+                    let key = PlanKey::New(Uuid::new_v4());
+                    let start = event.start + shift;
+                    (
+                        key,
+                        Some(PlanEvent {
+                            start,
+                            ..copy(event, key)
+                        }),
+                    )
+                })
             })
             .collect();
         if !self.fits(&edits) {
             self.notice = Some(PAST.into());
             return;
         }
-        for (src, (key, _)) in register.events.iter().zip(&edits) {
+        for (src, (key, _)) in register.events.iter().cycle().zip(&edits) {
             self.local.copy_link(src, *key);
         }
         // The cursor stays where the paste began, so pasting again lands on the same days.
         let first = edits[0].0;
-        let here = start == self.day && register.events[0].day() == register.start;
+        let here = starts[0] == self.day && register.events[0].day() == register.start;
         self.notice = Some(match edits.len() {
             1 => format!("Pasted {}", register.events[0].name),
             n => format!("Pasted {n} workouts"),
@@ -728,6 +807,7 @@ impl View {
     /// Runs an operation from the palette; false ends the program.
     fn run(&mut self, action: Action) -> bool {
         match action {
+            Action::Manage => self.manage(),
             Action::New => self.pick_template(),
             Action::Blank => {
                 self.selection = None;
@@ -735,8 +815,8 @@ impl View {
             }
             Action::Yank => self.yank(),
             Action::Paste => self.paste(),
-            Action::Steps => self.edit_steps(),
-            Action::Text => self.edit_text(),
+            Action::Steps => self.edit_workouts(false),
+            Action::Text => self.edit_workouts(true),
             Action::Rename => {
                 if let Some(event) = self.single() {
                     let name = event.name.clone().into();
@@ -1030,7 +1110,11 @@ impl View {
         let single = self.focus == DAYS && self.selection.is_none();
         let (first, last) = self.span();
         let mut plans: Vec<&Planned> = Vec::new();
-        for day in &self.report.calendar[first..=last] {
+        for index in first..=last {
+            if self.marked().is_some_and(|set| !set.contains(&index)) {
+                continue;
+            }
+            let day = &self.report.calendar[index];
             let pair = day.pairs().get(self.pair).and_then(|p| p.1);
             let picked = |i: usize| !single || pair == Some(i);
             plans.extend(
@@ -1203,6 +1287,8 @@ impl View {
                 }));
                 lines.push(Line::from(spans));
             }
+            Mode::Manage(m) => lines.push(m.footer()),
+            Mode::Batch(b) => lines.push(b.footer()),
             Mode::Steps(editor) => lines.push(Line::from(match &self.notice {
                 Some(notice) => vec![bold(format!(" {notice}"))],
                 None => editor.footer(),
@@ -1216,9 +1302,9 @@ impl View {
                 bold(format!(" {} ", count(changes, "unsent change"))),
                 Span::raw(format!(" {}", keys::hints(keys::Scope::Quit))),
             ])),
-            Mode::Rename(_, input) => {
+            Mode::Rename(_, _) => {
                 let mut spans = vec![ui::badge("NAME", ui::PLAN), Span::raw(" ")];
-                spans.extend(field(input));
+
                 let hint = self
                     .notice
                     .clone()
@@ -1243,8 +1329,21 @@ impl View {
 
     fn selected(&self) -> Line<'static> {
         let (first, last) = self.span();
+        if let Some(set) = self.marked() {
+            return Line::from(vec![
+                ui::badge("MARK", ui::FATIGUE),
+                Span::styled(format!(" {} ", count(set.len(), "day")), ui::ACCENT),
+                Span::raw(format!(
+                    "{TOGGLE_DAY} toggle · {} paste · {} edit · {} yank · {} delete · {BACK}",
+                    Action::Paste.key(),
+                    Action::Text.key(),
+                    Action::Yank.key(),
+                    Action::Delete.key()
+                )),
+            ]);
+        }
         let days = last + 1 - first;
-        let size = if self.selection.is_some_and(|s| s.weeks) {
+        let size = if self.selection.as_ref().is_some_and(|s| s.weeks) {
             count(days / 7, "week")
         } else {
             count(days, "day")
@@ -1260,7 +1359,7 @@ impl View {
                 Style::new().fg(ui::FATIGUE).bold(),
             ),
             Span::raw(format!(
-                " {} yank · {} delete · {} move · {BACK}",
+                " {TEXT} edit · {} yank · {} delete · {} move · {BACK}",
                 Action::Yank.key(),
                 Action::Delete.key(),
                 Action::Move.key()
@@ -1295,12 +1394,24 @@ impl View {
     /// Draws what is open over the dashboard.
     pub fn draw_mode(&self, buf: &mut Buffer, area: Rect) {
         match &self.mode {
+            Mode::Rename(e, input) => {
+                let title = format!("Rename · {} · {}", e.day().format("%a %d %b"), e.name);
+                let inner = sheet::frame(
+                    buf,
+                    area,
+                    (&title, &format!("{OPEN} keep · {BACK} cancel")),
+                    3,
+                );
+                draw_input(buf, inner, input);
+            }
             Mode::Review(review) => self.draw_review(review, buf, area),
             Mode::Command(palette) => palette.draw(buf, area),
             Mode::Propose(proposal) => self.draw_proposal(proposal, buf, area),
             Mode::Week(pick) => self.draw_weeks(pick, buf, area),
             Mode::Pick(picker) => self.draw_picker(picker, buf, area),
             Mode::Save(save) => self.draw_save(save, buf, area),
+            Mode::Manage(m) => m.draw(self, buf, area),
+            Mode::Batch(b) => b.draw(self, buf, area),
             Mode::Steps(editor) => editor.draw(&self.base.zones, buf, area),
             Mode::Reverts(entries, at) => {
                 let rows: Vec<Row> = entries

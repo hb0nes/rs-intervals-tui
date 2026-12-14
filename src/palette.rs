@@ -26,6 +26,7 @@ use crate::{
 pub enum Action {
     New,
     Blank,
+    Manage,
     Yank,
     Paste,
     Steps,
@@ -71,14 +72,15 @@ const fn op(name: &'static str, keys: &'static str, needs: Needs, action: Action
     }
 }
 
-const OPERATIONS: [Operation; 19] = [
-    op("new workout", "o", Needs::Workout, Action::New),
-    op("blank workout", "O", Needs::Workout, Action::Blank),
+const OPERATIONS: [Operation; 20] = [
+    op("new workout", "o", Needs::Plan, Action::New),
+    op("blank workout", "O", Needs::Plan, Action::Blank),
+    op("manage workout library", "b", Needs::Plan, Action::Manage),
     op("yank", "y", Needs::Plan, Action::Yank),
     op("paste alongside", "p P", Needs::Plan, Action::Paste),
-    op("edit steps", "e", Needs::Workout, Action::Steps),
-    op("edit as text", "E", Needs::Workout, Action::Text),
-    op("rename", "", Needs::Workout, Action::Rename),
+    op("edit steps", "e", Needs::Plan, Action::Steps),
+    op("edit as text", "E", Needs::Plan, Action::Text),
+    op("rename", "n", Needs::Workout, Action::Rename),
     op("scale", "< >", Needs::Plan, Action::Scale),
     op("progress", "", Needs::Plan, Action::Progress),
     op("swap with week", "", Needs::Plan, Action::Swap),
@@ -428,7 +430,8 @@ mod tests {
             ("cpwk\n", Action::CopyTo),
             ("revert\n", Action::Revert),
             ("text\n", Action::Text),
-            ("lib\n", Action::Save),
+            ("lib\n", Action::Manage),
+            ("save\n", Action::Save),
             ("\t\t\n", Action::Blank),
         ] {
             assert_eq!(run(true, true, keys), Ok(action), "{keys}");

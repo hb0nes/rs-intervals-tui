@@ -1,5 +1,6 @@
 //! The Intervals.icu workout library: planning from its templates, and saving workouts to it.
 
+pub mod manage;
 use crate::keys;
 use ratatui::{
     buffer::Buffer,
@@ -131,6 +132,26 @@ impl Collection {
 }
 const SOURCES: [&str; 4] = ["Library", "Recent", "Favourites", "Calendar"];
 const TARGETS: [&str; 3] = ["All", "Pace", "Power"];
+fn accepts(e: &PlanEvent, target: usize) -> bool {
+    match target {
+        1 => e.metrics.steps.iter().any(|s| s.pace.is_some()),
+        2 => uses_power(&Script::parse(&e.description).steps()),
+        _ => true,
+    }
+}
+fn filter_bar(buf: &mut Buffer, r: Rect, target: usize) {
+    let mut spans = vec![Span::styled(format!("{FILTER} target   "), MUTED)];
+    for (i, t) in TARGETS.iter().enumerate() {
+        let style = if target == i {
+            Style::new().fg(crate::ui::ACCENT).bg(TINT).bold()
+        } else {
+            Style::new().fg(MUTED)
+        };
+        let mark = if target == i { "●" } else { " " };
+        spans.push(Span::styled(format!(" {mark} {t:<6}"), style));
+    }
+    Paragraph::new(Line::from(spans)).render(r, buf);
+}
 /// The list `o` opens.
 pub struct Picker {
     source: usize,
@@ -146,6 +167,7 @@ pub struct Picker {
 
 /// The sheet `S` opens.
 pub struct Save {
+    back: Option<Box<manage::Manager>>,
     event: PlanEvent,
     name: Input,
     /// The folder picked; one past the last is a new one.
@@ -240,11 +262,8 @@ impl View {
             }
         };
         all.retain(|item| {
-            item.as_ref().is_some_and(|(_, e)| match picker.target {
-                1 => e.metrics.steps.iter().any(|s| s.pace.is_some()),
-                2 => uses_power(&Script::parse(&e.description).steps()),
-                _ => true,
-            })
+            item.as_ref()
+                .is_some_and(|(_, e)| accepts(e, picker.target))
         });
         if picker.source == 0 && picker.target == 0 {
             all.push(None);
@@ -352,27 +371,16 @@ impl View {
     pub fn draw_picker(&self, picker: &Picker, buf: &mut Buffer, area: Rect) {
         let found = self.found(picker);
         let templates = self.templates();
-        let steps = found
-            .get(picker.at)
-            .and_then(|item| item.as_ref())
-            .map_or(0, |(_, e)| {
-                e.description
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count()
-            });
-        let wanted = (steps as u16).clamp(1, 8) + 1;
-        let height = (found.len() as u16).clamp(1, 14) + 4 + wanted;
+        let wanted = 6;
         let day = picker.from.date.format("%a %m-%d");
         let title = format!(
-            "New workout · {day} · {} · {} · {}/{}",
+            "New workout · {day} · {} · {}/{}",
             SOURCES[picker.source],
-            TARGETS[picker.target],
             (picker.at + 1).min(found.len()),
             found.len()
         );
         let keys = format!(
-            "{NEXT} source · {FILTER} filter · {FAVOURITE} favourite · {PREVIEW_DOWN} steps · {OPEN} add · {BACK}"
+            "{PICK_J}/{PICK_K} move · {NEXT} source · {FAVOURITE} star · {PREVIEW_DOWN} steps · {OPEN} add · {BACK}"
         );
         // The state of the library takes a line of its own.
         let note = if picker.source != 0 {
@@ -392,18 +400,19 @@ impl View {
             }
         };
         let extra = 2 * u16::from(note.is_some());
-        let inner = sheet::frame(buf, area, (&title, &keys), height + extra);
+        let inner = sheet::frame(buf, area, (&title, &keys), 22);
         let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
         if inner.height < 3 + extra {
             return;
         }
+        filter_bar(buf, line(inner.y + 1), picker.target);
         let mut input = vec![Span::styled("› ", Style::new().fg(ORANGE).bold())];
         input.extend(field(&picker.input));
         Paragraph::new(Line::from(input)).render(line(inner.y), buf);
         if let Some(note) = note {
             Paragraph::new(note).render(line(inner.bottom() - 1), buf);
         }
-        let preview = inner.height.saturating_sub(extra + 3).min(wanted);
+        let preview = inner.height.saturating_sub(extra + 6).min(wanted);
         let room = usize::from(inner.height - 2 - extra - preview);
         if preview >= 2
             && let Some(Some((_, event))) = found.get(picker.at)
@@ -490,6 +499,7 @@ impl View {
         };
         self.want_library();
         self.mode = Mode::Save(Box::new(Save {
+            back: None,
             name: event.name.clone().into(),
             event,
             at: 0,
@@ -532,9 +542,9 @@ impl View {
         if stop || key.code == keys::BACK {
             save.ask = match save.ask {
                 Ask::NewFolder | Ask::Replace(_) if !stop => Ask::Folder,
-                Ask::Folder if !stop => Ask::Name,
+                Ask::Folder if !stop && save.back.is_none() => Ask::Name,
                 _ => {
-                    self.mode = Mode::Normal;
+                    self.mode = save.back.take().map_or(Mode::Normal, Mode::Manage);
                     return;
                 }
             };
@@ -630,11 +640,12 @@ impl View {
             save.problem = Some(err);
             return;
         }
+        let back = save.back.take();
         let name = save.name.value().trim().to_string();
         let (at, new) = (save.at, save.folder.value().trim().to_string());
         let folder = self.folders().get(at).map(|f| f.name.clone());
         let folder = folder.unwrap_or(new);
-        self.mode = Mode::Normal;
+        self.mode = back.map_or(Mode::Normal, Mode::Manage);
         self.notice = Some(format!("Saved {name} to {folder}"));
         self.folder = Some(folder);
     }

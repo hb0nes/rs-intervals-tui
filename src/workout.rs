@@ -124,9 +124,89 @@ impl PlanEvent {
     }
 }
 
+/// Section order preserves identity even when two workouts share a name and date.
+pub fn read_batch<'a>(
+    text: &str,
+    events: impl Iterator<Item = &'a PlanEvent>,
+    zones: &Zones,
+) -> Result<Vec<PlanEvent>, String> {
+    let text = text.replace("\r\n", "\n");
+    let mut parts = text.split("\n### workout ");
+    let mut out = vec![];
+    let broken = || "Keep all ### workout headings in their original order".to_string();
+    for (i, event) in events.enumerate() {
+        let section = parts.next().ok_or_else(broken)?;
+        let section = if i == 0 {
+            section.strip_prefix("### workout ").ok_or_else(broken)?
+        } else {
+            section
+        };
+        let (number, body) = section.split_once('\n').ok_or_else(broken)?;
+        if number != (i + 1).to_string() {
+            return Err(broken());
+        }
+        let mut lines = body.lines();
+        if !lines.next().is_some_and(|s| s.starts_with("name:"))
+            || !lines.next().is_some_and(|s| s.starts_with("date:"))
+            || lines.next() != Some("")
+        {
+            return Err(format!(
+                "Workout {number} · keep name, date and a blank line"
+            ));
+        }
+        let field = body;
+        if field.trim_end() == event.to_file().trim_end() {
+            out.push(event.clone());
+            continue;
+        }
+        let edited = event
+            .read_file(field, zones)
+            .map_err(|e| format!("Workout {number} · {e}"))?;
+        if edited.description.trim().is_empty() && !event.description.trim().is_empty() {
+            return Err(format!("Workout {number} has no steps"));
+        }
+        out.push(edited);
+    }
+    if parts.next().is_some() {
+        return Err(broken());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_sections_keep_duplicate_workouts_distinct() {
+        let zones = Zones::default();
+        let event = |id| {
+            crate::draft::tests::event(id, 4, "Easy").with_text("- 30m 70% Pace\n".into(), &zones)
+        };
+        let events = [event(1), event(2)];
+        let file = format!(
+            "### workout 1\n{}\n### workout 2\n{}",
+            events[0].to_file(),
+            events[1].to_file()
+        );
+        let parse = |s: &str| read_batch(s, events.iter(), &zones);
+        let renamed = parse(&file.replacen("Easy", "Short", 1).replace('\n', "\r\n")).unwrap();
+        assert_eq!(renamed[0].key, events[0].key);
+        assert_eq!(renamed[0].name, "Short");
+        assert_eq!(renamed[0].description, events[0].description);
+        assert!(renamed[1].same(&events[1]));
+        for invalid in [
+            file.replace("workout 2", "workout 1"),
+            file.replace("workout 1", "workout 2"),
+            file.split("### workout 2").next().unwrap().into(),
+            file.replace("date:", "name: duplicate\ndate:"),
+            file.replace("date:", "missing:"),
+            file.replace("2026-12-04", "later"),
+            format!("{file}\n### workout 3\n{}", events[0].to_file()),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn a_file_comes_back_as_the_workout_it_describes() {

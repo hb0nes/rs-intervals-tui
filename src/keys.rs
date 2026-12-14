@@ -23,6 +23,7 @@ pub enum Scope {
     Library,
     Week,
     Move,
+    Batch,
 }
 use Scope::*;
 struct Binding {
@@ -102,17 +103,21 @@ shortcuts! {
     Display [LAYOUT = Char('o')] "rows or cards" "" Ctrl;
     Display [GRAPH = Char('g')] "graph style" "" Ctrl;
     Display [THEME = Char('t')] "theme" "" Ctrl;
-    Plan [SELECT = Char('v'), WEEKS = Char('V')] "select days or weeks" "";
+    Plan [SELECT = Char('v'), WEEKS = Char('V')] "range / mark days, whole weeks on overview" "";
+    Plan [TOGGLE_DAY = Char(' ')] "toggle marked day" "";
     Plan [COMMAND = Char(':')] "command palette" "";
     Plan [REPEAT = Char('.')] "repeat last change" "";
     Plan [UNDO = Char('u')] "undo" "";
     Plan [REDO = Char('r')] "redo after undo" "" Ctrl;
     Step [INCREASE = Char('+'), DECREASE = Char('-')] "adjust by count" "adjust";
-    Step [TYPE = Char('i')] "type value" "type";
+    Batch [BATCH_STEPS = Char('e')] "edit selected row" "";
+    Batch [RESET_ROW = Char('u')] "reset selected workout" "";
+    Step [APPEND = Char('A'), INSERT = Char('I'), CHANGE = Char('C')] "append / insert / clear field" "edit";
+    Step [TYPE = Char('i')] "type value" "";
     Step [NAME = Char('n')] "rename workout" "";
     Step [VISUAL = Char('v')] "select steps" "select";
-    Step [GROUP = Char('r')] "repeat selection by count" "repeat";
-    Step [ADD = Char('a'), ABOVE = Char('A')] "add below / above" "";
+    Step [GROUP = Char('r')] "repeat steps / unwrap heading" "repeat";
+    Step [ADD = Char('a'), ABOVE = Char('O')] "add below / above" "";
     Step [YANK = Char('y'), PASTE = Char('p'), DELETE = Char('d')] "copy / paste / delete" "";
     Step [DOWN = Char('J'), UP = Char('K')] "reorder down / up" "";
     Step [TEXT = Char('E')] "edit text" "";
@@ -148,6 +153,10 @@ shortcuts! {
     Picker [PREVIEW_UP = KeyCode::PageUp, PREVIEW_DOWN = KeyCode::PageDown] "scroll steps" "";
     Picker [PICK_DOWN = KeyCode::Down, PICK_UP = KeyCode::Up] "navigate list" "";
     Picker [PICK_J = ROW_DOWN, PICK_K = ROW_UP, PICK_N = Char('n'), PICK_P = Char('p')] "navigate list" "" Ctrl;
+    Library [LIB_ADD = Char('a'), LIB_EDIT = Char('e'), LIB_DELETE = Char('d')] "create / edit / review deletion" "";
+    Library [LIB_CONFIRM = Char('D')] "confirm reviewed deletion" "";
+    Library [LIB_MARK = Char(' '), LIB_ALL = Char('V')] "mark one / all filtered" "";
+    Library [LIB_SEARCH = Char('/')] "search name or folder" "";
     Library [REPLACE = Char('r'), BOTH = Char('k')] "replace template / keep both" "";
     Text [WORD = Char('w'), CLEAR = Char('u')] "delete word / line" "" Ctrl;
     Text [HOME = Char('a'), TAIL = Char('e')] "start / end of input" "" Ctrl;
@@ -192,6 +201,20 @@ fn shared() -> impl Iterator<Item = (Scope, &'static str, String)> {
             format!("{UNDO} / {REDO} / {REPEAT}"),
         ),
         (Step, "keep / cancel", format!("{OPEN} / {BACK}")),
+        (
+            Library,
+            "navigate templates",
+            format!("{ROW_DOWN}/{ROW_UP} {PICK_J}/{PICK_K}"),
+        ),
+        (Library, "filter All / Pace / Power", FILTER.to_string()),
+        (Library, "rename / reload", format!("{NAME} / {REFRESH}")),
+        (
+            Batch,
+            "inspect / scroll steps",
+            format!("{ROW_DOWN}/{ROW_UP} {PREVIEW_UP}/{PREVIEW_DOWN}"),
+        ),
+        (Batch, "edit all as text", TEXT.to_string()),
+        (Batch, "apply to draft / cancel", format!("{OPEN} / {BACK}")),
         (
             Run,
             "cursor / jump ten",

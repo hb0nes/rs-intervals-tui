@@ -203,6 +203,62 @@ impl Api {
             .collect())
     }
 
+    pub fn manage(&self, change: &crate::library::manage::Change, zones: &Zones) -> Result<String> {
+        use crate::library::manage::Change;
+        let library = self.library(zones)?;
+        let items = match change {
+            Change::Remove(items) => items.as_slice(),
+            Change::Update(pair) => std::slice::from_ref(&pair.0),
+        };
+        ensure!(!items.is_empty(), "No templates selected");
+        let mut ids = Vec::new();
+        for item in items {
+            let PlanKey::Sent(id) = item.event.key else {
+                bail!("Not a saved template")
+            };
+            ensure!(
+                id > 0 && !ids.contains(&id),
+                "Invalid or duplicate template ID"
+            );
+            let found = library
+                .iter()
+                .find(|f| !f.plan && f.id == item.folder)
+                .and_then(|f| f.workouts.iter().find(|e| e.key == item.event.key));
+            ensure!(
+                found.is_some_and(|e| e.same(&item.event) && e.updated == item.event.updated),
+                "{} changed in the library. Reload to review.",
+                item.event.name
+            );
+            ids.push(id);
+        }
+        match change {
+            Change::Update(pair) => {
+                ensure!(pair.0.event.key == pair.1.key, "Template changed");
+                let path = format!("athlete/0/workouts/{}", ids[0]);
+                let body = update(&pair.0.event, &pair.1);
+                ensure!(pair.0.event.start == pair.1.start, "Templates cannot move");
+                if body == json!({}) {
+                    return Ok("Template unchanged".into());
+                }
+                let (status, _) = self.call("PUT", &path, Some(&body))?;
+                ensure!(status.is_success(), "Update failed ({status})");
+                Ok(format!("Saved {}", pair.1.name))
+            }
+            Change::Remove(_) => {
+                for (i, id) in ids.iter().enumerate() {
+                    let result = self.call("DELETE", &format!("athlete/0/workouts/{id}"), None);
+                    ensure!(
+                        result.is_ok_and(|(s, _)| s.is_success()),
+                        "Confirmed {i}/{} deletions. Check {} before retrying.",
+                        ids.len(),
+                        items[i].event.name
+                    );
+                }
+                Ok(format!("Deleted {} templates", ids.len()))
+            }
+        }
+    }
+
     /// Saves a workout as a template in the library.
     pub fn save(&self, saving: &Saving) -> Result<()> {
         let mut body = fields(&saving.event);
@@ -521,6 +577,70 @@ pub(crate) mod tests {
             (PlanKey::New(id), change(None, Some(event(0, 7, "Copy")))),
         ]);
         (changes, id)
+    }
+
+    #[test]
+    fn library_checks_all_targets_before_writing_and_reports_partial_deletes() {
+        use crate::library::manage::{Change as Task, Item};
+        let zones = Zones::default();
+        for status in [200, 409] {
+            let (api, log) = stub(move |request, _| match request {
+                "GET folders" => (
+                    200,
+                    json!([{"id":7,"type":"FOLDER","name":"Runs","children":[
+                        {"id":41,"type":"Run","name":"Hills","description":"- 15m 90% Pace"},
+                        {"id":42,"type":"Run","name":"Easy","description":"- 20m 70% Pace"}
+                    ]}]),
+                ),
+                "PUT workouts/41" | "DELETE workouts/41" => (200, json!({})),
+                "DELETE workouts/42" => (status, json!({})),
+                _ => (404, json!({})),
+            });
+            let items: Vec<_> = api
+                .library(&zones)
+                .unwrap()
+                .remove(0)
+                .workouts
+                .into_iter()
+                .map(|event| Item {
+                    folder: 7,
+                    name: "Runs".into(),
+                    event,
+                })
+                .collect();
+            let mut stale = items.clone();
+            stale[1].event.name = "Other".into();
+            assert!(
+                api.manage(&Task::Remove(stale), &zones)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("changed")
+            );
+            let mut renamed = items[0].event.clone();
+            renamed.name = "Climbs".into();
+            api.manage(&Task::Update(Box::new((items[0].clone(), renamed))), &zones)
+                .unwrap();
+            let result = api.manage(&Task::Remove(items), &zones);
+            if status == 409 {
+                assert!(result.unwrap_err().to_string().contains("Confirmed 1/2"));
+            } else {
+                assert!(result.unwrap().contains("Deleted 2"));
+            }
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+                [
+                    "GET folders",
+                    "GET folders",
+                    "GET folders",
+                    "PUT workouts/41",
+                    "GET folders",
+                    "DELETE workouts/41",
+                    "DELETE workouts/42"
+                ]
+            );
+            assert_eq!(log[3].1, json!({"name":"Climbs"}));
+        }
     }
 
     #[test]

@@ -26,11 +26,25 @@ fn edit(text: &str) -> io::Result<Option<String>> {
         .filter_map(|name| std::env::var(name).ok())
         .find(|editor| !editor.trim().is_empty())
         .unwrap_or_else(|| "vi".into());
+    let vim = editor
+        .split_whitespace()
+        .next()
+        .and_then(|e| std::path::Path::new(e).file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| matches!(s, "vi" | "vim" | "nvim" | "vim.basic" | "vim.tiny"));
+    let mut syntax = tempfile::Builder::new().suffix(".vim").tempfile()?;
+    let command = if vim {
+        syntax.write_all(include_bytes!("workout.vim"))?;
+        format!("{editor} -S \"$2\" \"$1\"")
+    } else {
+        format!("{editor} \"$1\"")
+    };
     let status = Command::new("sh")
         .arg("-c")
-        .arg(format!("{editor} \"$1\""))
+        .arg(command)
         .arg("sh")
         .arg(&path)
+        .arg(syntax.path())
         .env_remove("INTERVALS_API_KEY")
         .status()?;
     if matches!(status.code(), Some(126 | 127)) {
@@ -56,4 +70,42 @@ pub fn run(
     terminal.clear()?;
     signal_hook::low_level::unregister(guard);
     Ok(result)
+}
+
+#[test]
+fn vim_highlights_fields_and_jumps_between_sections() {
+    if Command::new("vim").arg("--version").output().is_err() {
+        return;
+    }
+    let mut buffer = tempfile::NamedTempFile::new().unwrap();
+    writeln!(buffer, "### workout 1\nname: Hills\ndate: 2026-12-14\n\n4x\n- 5m 90% Pace\n\n### workout 2\nname: Easy\ndate: 2026-12-15\n\n- 30m 70% Pace").unwrap();
+    let mut script = tempfile::NamedTempFile::new().unwrap();
+    script.write_all(include_bytes!("workout.vim")).unwrap();
+    writeln!(script, r#"
+for [ln, col, kind] in [[1,1,'Section'],[2,1,'Field'],[2,7,'Title'],[3,7,'Date'],[5,1,'Count'],[6,3,'Time'],[6,6,'Target'],[6,10,'Role']]
+  call assert_equal('Workout'.kind, synIDattr(synID(ln,col,1),'name'))
+endfor
+normal ]w
+call assert_equal(8,line('.'))
+normal [w
+call assert_equal(1,line('.'))
+if len(v:errors)
+  for msg in v:errors
+    echom msg
+  endfor
+  cq
+endif
+qa!
+"#).unwrap();
+    let output = Command::new("vim")
+        .args(["-Nu", "NONE", "-i", "NONE", "-n", "-es", "-V1", "-S"])
+        .arg(script.path())
+        .arg(buffer.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

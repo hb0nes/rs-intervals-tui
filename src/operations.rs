@@ -254,6 +254,10 @@ impl View {
 
     /// Asks which week to swap with or copy to.
     pub fn pick_week(&mut self, copy: bool) {
+        if self.marked().is_some() {
+            self.notice = Some("Clear marked days before copying or swapping whole weeks".into());
+            return;
+        }
         let week = self.day / 7;
         let from = if copy && self.selection.is_some() {
             let (first, last) = self.span();

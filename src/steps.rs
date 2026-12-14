@@ -18,7 +18,7 @@ use crate::{
     detail,
     draft::At,
     keys,
-    planner::{field, letter, type_into},
+    planner::{letter, type_into},
     script::{Piece, Role, Script, Size, show_target, size, target},
     sheet,
     ui::{self, ACCENT, MUTED, ORANGE, PLAN, TINT},
@@ -232,6 +232,9 @@ impl Editor {
         &self.script.blocks[block].steps[step]
     }
 
+    pub fn set_notice(&mut self, message: String) {
+        self.notice = Some(message);
+    }
     pub fn typing(&self) -> bool {
         self.typing.is_some()
     }
@@ -391,7 +394,17 @@ impl Editor {
             keys::RIGHT => self.pace = true,
             keys::INCREASE | keys::PLUS_ALT => self.adjust_many(1, n.max(1)),
             keys::DECREASE | keys::MINUS_ALT => self.adjust_many(-1, n.max(1)),
-            keys::TYPE => self.typing = Some((Typing::Value, self.value().into())),
+            keys::TYPE | keys::APPEND | keys::INSERT | keys::CHANGE => {
+                let mut input: Input = if code == keys::CHANGE {
+                    Input::default()
+                } else {
+                    self.value().into()
+                };
+                if code == keys::INSERT {
+                    input.handle(tui_input::InputRequest::GoToStart);
+                }
+                self.typing = Some((Typing::Value, input));
+            }
             keys::NAME => {
                 self.typing = Some((Typing::Name, self.event.name.clone().into()));
             }
@@ -832,12 +845,29 @@ impl Editor {
         self.at += 1;
     }
 
+    fn unwrap_repeat(&mut self, b: usize) {
+        let block = &self.script.blocks[b];
+        let (line, at, _) = block.reps.clone().unwrap();
+        let mut heading = self.script.lines[line].clone();
+        heading.replace_range(at.start..at.end + 1, "");
+        if heading.trim().is_empty() {
+            self.script.remove(line..line + 1);
+        } else {
+            self.script.lines[line] = heading.trim().into();
+            self.script = Script::parse(&self.script.text());
+        }
+        self.pace = false;
+        self.notice = Some(format!("Repeat removed · steps kept · {UNDO} undo"));
+    }
+
     /// Makes the step a repeat of itself with a rest.
     fn repeat(&mut self) {
         let (Row::Reps(b) | Row::Step(b, _)) = self.row();
         let block = &self.script.blocks[b];
-        if block.reps.is_some() {
-            self.notice = Some("v selects a set · 3r repeats the selection three times".into());
+        if matches!(self.row(), Row::Reps(_)) {
+            self.unwrap_repeat(b);
+        } else if block.reps.is_some() {
+            self.notice = Some(format!("Use {GROUP} on the count to unwrap"));
         } else if let [piece] = &block.steps[..]
             && piece.role == Role::Steady
         {
@@ -852,6 +882,12 @@ impl Editor {
     }
 
     fn delete(&mut self) {
+        if let Row::Reps(b) = self.row()
+            && self.script.blocks.len() == 1
+        {
+            self.unwrap_repeat(b);
+            return;
+        }
         if let Row::Step(b, _) = self.row()
             && self.script.blocks[b].steps.len() == 1
             && self.script.blocks[b].reps.is_some()
@@ -866,13 +902,13 @@ impl Editor {
     /// What the keys do, or what is being typed.
     pub fn footer(&self) -> Vec<Span<'static>> {
         let bold = Style::new().fg(ORANGE).bold();
-        if let Some((what, input)) = &self.typing {
+        if let Some((what, _)) = &self.typing {
             let label = match what {
                 Typing::Name => " Name  ",
                 Typing::Value => " Value  ",
             };
             let mut spans = vec![ui::badge(label.trim(), ui::EASY), Span::raw(" ")];
-            spans.extend(field(input));
+
             let hint = self
                 .notice
                 .clone()
@@ -909,14 +945,20 @@ impl Editor {
                     ),
                     Style::new().fg(PLAN).bold(),
                 ),
-                Span::raw(if self.group.is_some() {
-                    format!("{} · {OPEN} keep linked", keys::hints(keys::Scope::Set))
-                } else {
-                    format!(
-                        "{LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} · {} · {HELP} help",
-                        keys::hints(keys::Scope::Step)
-                    )
-                }),
+                Span::raw(
+                    if self.group.is_none() && matches!(self.row(), Row::Reps(_)) {
+                        format!(
+                            "{GROUP} unwrap · {CHANGE} count · {INCREASE}/{DECREASE} adjust · {HELP} help"
+                        )
+                    } else if self.group.is_some() {
+                        format!("{} · {OPEN} keep linked", keys::hints(keys::Scope::Set))
+                    } else {
+                        format!(
+                            "{LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} · {} · {HELP} help",
+                            keys::hints(keys::Scope::Step)
+                        )
+                    },
+                ),
             ],
         }
     }
@@ -929,6 +971,15 @@ impl Editor {
         let keys = format!("{OPEN} keep · {BACK} drop");
         let inner = sheet::frame(buf, area, (&title, &keys), rows.len() as u16 + 7);
         let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
+        if let Some((Typing::Name, input)) = &self.typing {
+            let rect = Rect::new(
+                inner.x + 1,
+                inner.y.saturating_sub(1),
+                inner.width.saturating_sub(2),
+                1,
+            );
+            crate::planner::draw_input(buf, rect, input);
+        }
         let bars = Rect {
             height: inner.height.min(2),
             ..line(inner.y)
@@ -960,7 +1011,7 @@ impl Editor {
                 }
                 lit = 1 + usize::from(self.pace);
             }
-            if i == self.at {
+            if i == self.at && !self.typing() {
                 light(&mut text, lit);
             }
             if let Some(g) = &self.group
@@ -980,6 +1031,7 @@ impl Editor {
                 }
                 text.spans
                     .insert(0, Span::styled(marker, Style::new().fg(ACCENT).bold()));
+                lit += 1;
             }
             let indent = 2 * u16::from(step.depth);
             let place = line(y);
@@ -994,7 +1046,15 @@ impl Editor {
             if i == self.at {
                 buf[(inner.x, y)].set_symbol("▶").set_fg(ACCENT);
             }
+            let offset = text.spans.iter().take(lit).map(Span::width).sum::<usize>() as u16;
             Paragraph::new(text).render(place, buf);
+            if i == self.at
+                && let Some((Typing::Value, input)) = &self.typing
+            {
+                let w = (input.visual_cursor() as u16 + 2).max(8).min(place.width);
+                let x = (place.x + offset).min(place.right().saturating_sub(w));
+                crate::planner::draw_input(buf, Rect::new(x, y, w, 1), input);
+            }
         }
         if inner.height > 3 {
             Paragraph::new(self.totals()).render(line(inner.bottom() - 1), buf);
@@ -1364,7 +1424,7 @@ mod tests {
         assert!(e.event.description.starts_with("\n4x\n- 35m"));
         press(&mut e, "Ggg");
         assert_eq!(e.at, 0);
-        press(&mut e, "A");
+        press(&mut e, "O");
         assert_eq!(e.rows().len(), 7);
         press(&mut e, "vjd");
         assert_eq!(e.rows().len(), 7);
@@ -1377,6 +1437,23 @@ mod tests {
         assert_eq!(e.rows().len(), 2);
         press(&mut e, "u");
         assert_eq!(e.event.description, SUB_T);
+    }
+    #[test]
+    fn inline_append_insert_change_and_unwrap() {
+        let mut e = editor("Easy", STEADY);
+        press(&mut e, "C5m\nI1\nA30s\n");
+        assert!(
+            e.event.description.contains("15m30s"),
+            "{}",
+            e.event.description
+        );
+        press(&mut e, "rd");
+        assert!(!e.event.description.contains("2x"));
+        assert!(e.event.description.contains("15m30s"));
+        press(&mut e, "u");
+        assert!(e.event.description.contains("2x"));
+        press(&mut e, "r");
+        assert!(!e.event.description.contains("2x"));
     }
     #[test]
     fn steps_come_go_and_repeat() {

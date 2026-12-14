@@ -156,7 +156,9 @@ impl View {
             && (matches!(
                 self.mode,
                 Mode::Normal | Mode::Review(_) | Mode::Carry(_) | Mode::Week(_) | Mode::Propose(_)
-            ) || matches!(&self.mode,Mode::Steps(s) if !s.typing()))
+            ) || matches!(&self.mode,Mode::Steps(s) if !s.typing())
+                || matches!(&self.mode, Mode::Batch(b) if b.editor.as_ref().is_none_or(|e| !e.typing()))
+                || matches!(&self.mode, Mode::Manage(m) if m.listing()))
         {
             self.help = Some(Default::default());
             return true;
@@ -739,11 +741,16 @@ impl View {
                 "NORMAL",
                 ACCENT,
                 match self.focus {
-                    0 => format!("{ROW_DOWN}/{ROW_UP} week · {OPEN} days · {COMMAND}"),
+                    0 => format!(
+                        "{OPEN} days  {} new  {} library  {COMMAND}",
+                        crate::palette::Action::New.key(),
+                        crate::palette::Action::Manage.key()
+                    ),
                     DAYS => format!(
-                        "{LEFT}{ROW_DOWN}{ROW_UP}{RIGHT} · {EARLIER}/{LATER} week · {} edit · {} new · {COMMAND}",
+                        "{} edit  {NAME} name  {} new  {} library  {COMMAND}",
                         crate::palette::Action::Steps.key(),
-                        crate::palette::Action::New.key()
+                        crate::palette::Action::New.key(),
+                        crate::palette::Action::Manage.key()
                     ),
                     _ => format!("{LEFT}/{RIGHT} move · {OPEN} zoom"),
                 },
@@ -852,7 +859,10 @@ impl View {
             let pick = Pick {
                 day: self.day,
                 pair: self.pair,
-                span: self.selection.map(|_| self.span()),
+                span: self.selection.as_ref().map(|_| self.span()),
+                marks: self
+                    .marked()
+                    .map(|set| std::array::from_fn(|i| set.contains(&(self.day / 7 * 7 + i)))),
             };
             let (mut source, panels) =
                 ui::dashboard(&self.report, width, Some(pick), &self.settings);
@@ -959,6 +969,7 @@ enum Message {
     Sent(Sent),
     Library(Result<Vec<Folder>, String>),
     Saved(Result<(), String>),
+    Managed(Result<String, String>),
 }
 
 /// Starts the work the view asked for.
@@ -990,6 +1001,9 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
             Job::Check(id, changes) => {
                 let result = api.conflicts(&changes, &zones);
                 Message::Checked(id, result.map_err(|err| format!("{err:#}")))
+            }
+            Job::Manage(change) => {
+                Message::Managed(api.manage(&change, &zones).map_err(|e| format!("{e:#}")))
             }
             Job::Save(saving) => {
                 Message::Saved(api.save(&saving).map_err(|err| format!("{err:#}")))
@@ -1104,6 +1118,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     Message::Checked(id, result) => view.checked_for(id, result),
                     Message::Progress(done) => view.progress(done),
                     Message::Library(result) => view.shelve(result),
+                    Message::Managed(result) => view.managed(result),
                     Message::Saved(result) => view.saved(result),
                     Message::Sent(sent) => {
                         if !view.sent(sent) {
@@ -1524,6 +1539,183 @@ mod tests {
         assert_eq!(v.report.calendar[v.day].plans.len(), 1);
     }
 
+    #[test]
+    fn picker_keeps_filter_in_place_and_name_is_editable_from_days() {
+        let mut v = big_week();
+        v.shelve(Ok(crate::library::tests::library()));
+        type_keys(&mut v, "o");
+        let target = |v: &View, expected: &str| {
+            let text = draw(v);
+            assert!(text.contains("Ctrl-J/Ctrl-K"), "{text}");
+            text.lines()
+                .position(|l| l.contains("Ctrl-F target") && l.contains(expected))
+                .unwrap()
+        };
+        let y = target(&v, "● All");
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        v.press(ctrl('f'));
+        assert_eq!(target(&v, "● Pace"), y);
+        type_keys(&mut v, "noresults");
+        v.press(ctrl('f'));
+        assert_eq!(target(&v, "● Power"), y);
+        type_keys(&mut v, "\x1b\nn!");
+        assert!(draw(&v).contains("Recovery 20m!"), "{}", draw(&v));
+        type_keys(&mut v, "\n");
+        assert_eq!(v.draft.changes.len(), 1);
+        type_keys(&mut v, "u");
+        assert!(v.draft.changes.is_empty());
+    }
+
+    #[test]
+    fn manage_library_from_overview_and_review_only_filtered_templates() {
+        let mut v = big_week();
+        v.fetch = Refresh::Running;
+        v.shelve(Ok(crate::library::tests::library()));
+        assert!(footer(&v).contains("b library"));
+        type_keys(&mut v, "b");
+        assert!(draw(&v).contains("Run library"));
+        assert!(!draw(&v).contains("Sherman"));
+        let filter = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let filter_y = |v: &View| {
+            draw(v)
+                .lines()
+                .position(|l| l.contains("Ctrl-F target"))
+                .unwrap()
+        };
+        let y = filter_y(&v);
+        v.press(filter);
+        assert!(draw(&v).contains("● Pace"));
+        v.press(filter);
+        assert_eq!(filter_y(&v), y);
+        let text = draw(&v);
+        assert!(
+            text.contains("● Power") && text.contains("Hills") && !text.contains("Easy 45m"),
+            "{text}"
+        );
+        assert!(footer(&v).contains("Ctrl-J/Ctrl-K"), "{}", footer(&v));
+        type_keys(&mut v, "Vd\n");
+        assert!(v.job.is_none() && draw(&v).contains("permanently"));
+        type_keys(&mut v, "\x1bdD");
+        let Some(Job::Manage(crate::library::manage::Change::Remove(items))) = v.job.take() else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].event.name, "Hills");
+        v.managed(Err("Did not send".into()));
+        v.fetch = Refresh::Idle;
+        type_keys(&mut v, "n!\n\n");
+        let Some(Job::Manage(crate::library::manage::Change::Update(edit))) = v.job.take() else {
+            panic!()
+        };
+        assert_eq!(edit.1.name, "Hills!");
+        v.managed(Ok("saved".into()));
+        v.fetch = Refresh::Idle;
+        type_keys(&mut v, "e");
+        let writing = v.writing.take().unwrap();
+        let text = writing.text.replace("8x", "6x");
+        v.written(writing, Ok(Some(text)));
+        assert!(draw(&v).contains("6x"));
+        type_keys(&mut v, "\x1ba");
+        let writing = v.writing.take().unwrap();
+        v.written(
+            writing,
+            Ok(Some("name: New hills\n\n- 15m 70% Pace\n".into())),
+        );
+        assert!(draw(&v).contains("Save to library"));
+        type_keys(&mut v, "\n");
+        assert!(matches!(v.job.take(), Some(Job::Save(_))));
+        v.saved(Ok(()));
+        assert!(matches!(v.mode, Mode::Manage(_)));
+        assert!(v.draft.changes.is_empty());
+    }
+    #[test]
+    fn sparse_selection_pastes_edits_and_deletes_only_marked_days() {
+        let mut v = big_week();
+        type_keys(&mut v, "\nyVll ll ");
+        assert_eq!(v.targets().0.len(), 3);
+        assert!(footer(&v).contains("3 days"));
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for cards in [true, false] {
+            v.settings.cards = cards;
+            t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+            let text = screen(&t);
+            assert!(text.contains("◆Fri"), "{text}");
+        }
+        type_keys(&mut v, "p");
+        let mut keys = std::collections::BTreeSet::new();
+        for (i, d) in v.report.calendar[42..49].iter().enumerate() {
+            assert_eq!(d.plans.len(), 1 + usize::from([0, 2, 4].contains(&i)));
+            for plan in &d.plans {
+                assert!(keys.insert(plan.key));
+            }
+        }
+        type_keys(&mut v, "u");
+        assert!(v.draft.changes.is_empty());
+        v.go(42);
+        type_keys(&mut v, "Vll ll d");
+        assert_eq!(v.draft.changes.len(), 3);
+        type_keys(&mut v, "u");
+        v.go(42);
+        type_keys(&mut v, "Vll ll E");
+        let writing = v.writing.take().unwrap();
+        assert_eq!(writing.text.matches("### workout").count(), 3);
+        assert!(!writing.text.contains("Sub-T"));
+        let text = writing.text.replace("name: ", "name: Edited ");
+        v.written(writing, Ok(Some(text)));
+        type_keys(&mut v, "\n");
+        assert_eq!(v.draft.changes.len(), 3);
+        type_keys(&mut v, "u");
+        assert!(v.draft.changes.is_empty());
+    }
+    #[test]
+    fn five_distinct_workouts_are_reviewed_and_applied_together() {
+        let mut v = big_week();
+        v.base
+            .events
+            .retain(|e| !matches!(e.key, crate::workout::PlanKey::Sent(18 | 20)));
+        v.redraft();
+        type_keys(&mut v, "VE");
+        let writing = v.writing.take().unwrap();
+        assert_eq!(writing.text.matches("### workout").count(), 5);
+        let text = writing
+            .text
+            .replace("name: ", "name: Next ")
+            .replace("45m 71", "50m 71");
+        v.written(writing, Ok(Some(text.replace("8x\n", "100x\n"))));
+        assert!(v.draft.changes.is_empty());
+        assert!(footer(&v).contains("Workout 5"), "{}", footer(&v));
+        type_keys(&mut v, "E");
+        let retry = v.writing.take().unwrap();
+        assert!(retry.text.contains("100x"));
+        v.written(retry, Ok(Some(text)));
+        type_keys(&mut v, "j");
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+        let screen_text = screen(&t);
+        for title in [
+            "5 workouts",
+            "5 changed",
+            "Next Sub-T 3x8m",
+            "Next Recovery",
+            "Next Easy",
+            "Next Sub-T 4x6m",
+            "Next Sub-T 8x3m",
+        ] {
+            assert!(screen_text.contains(title), "{title} · {screen_text}");
+        }
+        assert!(v.draft.changes.is_empty());
+        type_keys(&mut v, "eC7");
+        t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+        assert!(screen(&t).contains("▶7"));
+        type_keys(&mut v, "\n\n");
+        assert!(draw(&v).contains("7x8m"));
+        type_keys(&mut v, "u");
+        assert!(draw(&v).contains("4 changed"));
+        type_keys(&mut v, "\n");
+        assert_eq!(v.draft.changes.len(), 4);
+        type_keys(&mut v, "u");
+        assert!(v.draft.changes.is_empty());
+    }
     #[test]
     fn mode_colours_follow_the_theme_in_a_small_terminal() {
         for theme in crate::theme::Theme::ALL {

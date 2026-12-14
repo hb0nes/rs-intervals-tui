@@ -1,5 +1,6 @@
 mod adjust;
 mod api;
+mod batch;
 mod daily;
 mod data;
 mod days;

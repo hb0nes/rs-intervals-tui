@@ -30,10 +30,14 @@ pub struct Pick {
     pub pair: usize,
     /// First and last day of a selection around the cursor.
     pub span: Option<(usize, usize)>,
+    pub marks: Option<[bool; 7]>,
 }
 
 impl Pick {
     pub fn spans(&self, day: usize) -> bool {
+        if let Some(marks) = self.marks {
+            return day / 7 == self.day / 7 && marks[day % 7];
+        }
         self.span.is_some_and(|(a, b)| (a..=b).contains(&day))
     }
 }
@@ -540,6 +544,9 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
         if pick.is_some_and(|p| p.spans(i)) {
             let rows = Rect::new(inner.x, first_row, inner.width, y - first_row);
             buf.set_style(rows, TINT_STYLE);
+            buf[(x0 - 1, first_row)]
+                .set_symbol(if picked.is_some() { "◆" } else { "✓" })
+                .set_fg(ACCENT);
         }
     }
     let week_data = &report.weeks[week];
@@ -644,7 +651,9 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, pick: Optio
     let pair = pairs.get(shown).copied().unwrap_or((None, None));
     let is_today = report.today_index == Some(i);
     let (status, status_color) = status(report, i, day, pair);
-    let mark = if is_selected {
+    let mark = if pick.is_some_and(|p| p.spans(i)) {
+        if is_selected { "◆" } else { "✓" }
+    } else if is_selected {
         "▶"
     } else if is_today {
         "›"
@@ -1068,6 +1077,7 @@ mod tests {
                 day: 11,
                 pair,
                 span: None,
+                marks: None,
             };
             render(&report, area, &mut buf, Some(pick), cards);
             let plain = text(&buf, false);

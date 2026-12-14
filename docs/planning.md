@@ -141,15 +141,17 @@ one workout.
 | `h j k l` | move; `j`/`k` visit every workout of a day before leaving it | `j`/`k` weeks |
 | `H` / `L` | previous / next week, same weekday | |
 | `v` | select days from here, across weeks with `H`/`L` | |
-| `V` | select the week | select weeks, extend with `j`/`k` |
+| `V` | mark this day, move and use `Space` to toggle others | select weeks, extend with `j`/`k` |
 | `y` | yank the workout or selection | yank the week or selection |
 | `d` | delete it, into the register | same |
-| `p` | paste from the cursor's day on; a yanked week lands on the cursor's week, weekday to weekday | paste into the week |
+| `p` | paste alongside or repeat one day on all selected days | paste into the week |
 | `m` | pick up the workout or selection, `h j k l H L` to carry, `Enter` to drop, `Esc` to put back | same, for the week |
 | `<` / `>` | open the scale sheet at 90% / 110%; pressed again, 10% further | same, for the week |
-| `e` | step editor | |
-| `E` | this workout in `$EDITOR` | |
-| `o` | new workout on this day | |
+| `e` | step editor or selection review | review the week |
+| `E` | open workout or selection as text | open all editable workouts as text |
+| `n` | rename this workout | |
+| `o` | new workout on this day | same |
+| `b` | manage library templates | same |
 | `S` | save this workout to the library | |
 | `.` | repeat the last delete, paste, scale or progress here | same |
 | `u` / `Ctrl-R` | undo / redo | same |
@@ -275,6 +277,8 @@ totals leave it out and say so with a trailing `+`, and the server's number repl
 
 `j`/`k` step, `h`/`l` field, `+`/`-` adjust, `i` type a value, `a` add a step, `r` repeat it with a
 rest, `d` delete one, `E` as text, `Enter` keep, `Esc` drop the edit. It opens on the repeat count.
+Use `r` on a count to remove the repeat and keep its steps. Use `O` to add a step above.
+`A` appends, `I` inserts at the start and `C` clears the field before typing.
 Adjusting moves reps by 1, work and easy steps by 1 minute (5 seconds below a minute), rests by 15
 seconds and a pace range by 1%. Profile, time and load follow every key, and so does the dashboard
 behind it. `a` on the warm-up or cool-down puts a steady step between the two.
@@ -286,6 +290,8 @@ The name follows the steps when it contains their old size: `2x12m` in "Sub-T 2x
 
 `$VISUAL`, then `$EDITOR`, then `vi`. The file holds `name:`, `date:`, a blank line and the
 description. An unchanged file or a non-zero exit (`:cq`) changes nothing.
+Multiple workouts share a buffer with numbered headings in a fixed order. Review one row
+at a time with `j`/`k`. Accepting the batch updates the draft in one undo step.
 
 ### Scale
 
@@ -336,9 +342,8 @@ preview joins the draft as one undo step on `Enter`.
 
 ## 11. Not included
 
-Whole weeks as text, keeping a draft between sessions, editing finished workouts, sports other than
-running, races and notes, targets by heart rate alone, deleting from the library, and applying
-Intervals.icu plans.
+Editing finished workouts, sports other than running, races and notes, targets by heart rate
+alone, and applying Intervals.icu plans.
 
 ## 12. Phases
 
