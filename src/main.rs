@@ -9,6 +9,7 @@ mod external;
 mod graph;
 mod interactive;
 mod journal;
+mod keys;
 mod library;
 mod operations;
 mod palette;

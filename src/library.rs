@@ -328,10 +328,10 @@ impl View {
             if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                 picker.source = (picker.source + if key.code == KeyCode::Tab { 1 } else { 3 }) % 4;
                 picker.at = 0;
-            } else if control && key.code == KeyCode::Char('f') {
+            } else if control && key.code == crate::keys::FILTER {
                 picker.target = (picker.target + 1) % 3;
                 picker.at = 0;
-            } else if key.code == KeyCode::Char('*') {
+            } else if key.code == crate::keys::FAVOURITE {
                 if let Some(e) = event {
                     self.collection.star(&e);
                     if picker.source == 2 {

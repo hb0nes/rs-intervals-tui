@@ -16,10 +16,11 @@ use crate::{
     days::{clock, profile},
     detail,
     draft::At,
+    keys,
     planner::{field, letter, type_into},
     script::{Piece, Role, Script, Size, show_target, size, target},
     sheet,
-    ui::{ACCENT, MUTED, ORANGE, PLAN, TINT},
+    ui::{self, ACCENT, MUTED, ORANGE, PLAN, TINT},
     workout::PlanEvent,
 };
 
@@ -188,10 +189,7 @@ impl Editor {
         let before = self.snapshot();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.typing.is_none()
-            && matches!(
-                (ctrl, key.code),
-                (false, KeyCode::Char('u')) | (true, KeyCode::Char('r'))
-            )
+            && matches!((ctrl, key.code), (false, keys::UNDO) | (true, keys::REDO))
         {
             let (from, to) = if ctrl {
                 (&mut self.redo, &mut self.undo)
@@ -259,27 +257,35 @@ impl Editor {
             _ if control => {}
             KeyCode::Esc if self.anchor.take().is_some() || n > 0 || gg => return Pressed::Stay,
             KeyCode::Esc | KeyCode::Char('q') => return Pressed::Drop,
-            KeyCode::Char('f') if self.group.is_some() => {
+            keys::EXPAND if self.group.is_some() => {
                 self.script = Script::parse(&self.event.description);
                 self.group = None;
                 self.origin = (self.event.name.clone(), self.script.clone());
                 self.anchor = None;
             }
-            KeyCode::Char(c @ ('[' | ']')) if self.group.is_some() => {
+            keys::LESS | keys::MORE if self.group.is_some() => {
                 let group = self.group.as_mut().unwrap();
-                group.count = if c == '[' {
+                group.count = if code == keys::LESS {
                     group.count.saturating_sub(1).max(2)
                 } else {
                     (group.count + 1).min(99)
                 };
             }
-            KeyCode::Char('d' | 'y' | 'p' | 'r' | 'a' | 'A' | 'J' | 'K' | 'v')
+            keys::DELETE
+            | keys::YANK
+            | keys::PASTE
+            | keys::GROUP
+            | keys::ADD
+            | keys::ABOVE
+            | keys::DOWN
+            | keys::UP
+            | keys::VISUAL
                 if self.group.is_some() =>
             {
                 self.notice =
                     Some("Linked set · f expands copies before structural edits · u undo".into());
             }
-            KeyCode::Char('v') => {
+            keys::VISUAL => {
                 if self.anchor.take().is_none() {
                     self.anchor = Some(self.at)
                 }
@@ -287,32 +293,32 @@ impl Editor {
             KeyCode::Char('g') if gg => self.at = 0,
             KeyCode::Char('g') => self.pending_g = true,
             KeyCode::Char('G') => self.at = self.rows().len() - 1,
-            KeyCode::Char('y') => self.yank_steps(false),
-            KeyCode::Char('d') if self.anchor.is_some() => self.yank_steps(true),
-            KeyCode::Char('p') => self.paste_steps(),
-            KeyCode::Char('J' | 'K') => self.reorder(code == KeyCode::Char('J')),
-            KeyCode::Char('A') => self.add_above(),
-            KeyCode::Char('r') if self.anchor.is_some() => self.group(n.max(2)),
-            KeyCode::Char('.') => {
+            keys::YANK => self.yank_steps(false),
+            keys::DELETE if self.anchor.is_some() => self.yank_steps(true),
+            keys::PASTE => self.paste_steps(),
+            keys::DOWN | keys::UP => self.reorder(code == keys::DOWN),
+            keys::ABOVE => self.add_above(),
+            keys::GROUP if self.anchor.is_some() => self.group(n.max(2)),
+            keys::REPEAT => {
                 if let Some((pace, by, times)) = self.last_adjust {
                     self.pace = pace;
                     self.adjust_many(by, if n == 0 { times } else { n })
                 }
             }
             KeyCode::Enter => return Pressed::Keep,
-            KeyCode::Char('E') => return Pressed::Text,
+            keys::TEXT => return Pressed::Text,
             KeyCode::Char('j') => self.at += 1,
             KeyCode::Char('k') => self.at = self.at.saturating_sub(1),
             KeyCode::Char('h') => self.pace = false,
             KeyCode::Char('l') => self.pace = true,
-            KeyCode::Char('+' | '=') => self.adjust_many(1, n.max(1)),
-            KeyCode::Char('-' | '_') => self.adjust_many(-1, n.max(1)),
-            KeyCode::Char('i') => self.typing = Some((Typing::Value, self.value().into())),
-            KeyCode::Char('n') => {
+            keys::INCREASE | KeyCode::Char('=') => self.adjust_many(1, n.max(1)),
+            keys::DECREASE | KeyCode::Char('_') => self.adjust_many(-1, n.max(1)),
+            keys::TYPE => self.typing = Some((Typing::Value, self.value().into())),
+            keys::NAME => {
                 self.typing = Some((Typing::Name, self.event.name.clone().into()));
             }
-            KeyCode::Char('a') => self.add(),
-            KeyCode::Char('r') => self.repeat(),
+            keys::ADD => self.add(),
+            keys::GROUP => self.repeat(),
             KeyCode::Char('d') => {
                 self.yank_steps(false);
                 self.notice = None;
@@ -763,7 +769,7 @@ impl Editor {
                 Typing::Name => " Name  ",
                 Typing::Value => " Value  ",
             };
-            let mut spans = vec![Span::styled(label, bold)];
+            let mut spans = vec![ui::badge(label.trim(), ui::EASY), Span::raw(" ")];
             spans.extend(field(input));
             let hint = self.notice.as_deref().unwrap_or("Enter set · Esc back");
             spans.push(Span::styled(format!("  {hint}"), MUTED));
@@ -772,14 +778,16 @@ impl Editor {
         match &self.notice {
             Some(notice) => vec![Span::styled(format!(" {notice}"), bold)],
             None => vec![
+                if self.anchor.is_some() {
+                    ui::badge("VISUAL", ui::FATIGUE)
+                } else if self.group.is_some() {
+                    ui::badge("SET", ui::EASY)
+                } else {
+                    ui::badge("STEP", ui::PLAN)
+                },
                 Span::styled(
                     format!(
-                        " {} {}/{} {} ",
-                        if self.anchor.is_some() {
-                            "VISUAL"
-                        } else {
-                            "STEP"
-                        },
+                        " {}/{} {} ",
                         self.at + 1,
                         self.rows().len(),
                         if self.pending_g {
@@ -792,12 +800,12 @@ impl Editor {
                             "duration".into()
                         }
                     ),
-                    bold,
+                    Style::new().fg(PLAN).bold(),
                 ),
                 Span::raw(if self.group.is_some() {
-                    "[ ] set count · f expand · Enter keep expanded"
+                    format!("{} · Enter keep expanded", keys::hints(keys::Scope::Set))
                 } else {
-                    "hjkl · +/- adjust · i type · v select · r repeat · ? help"
+                    format!("hjkl · {} · ? help", keys::hints(keys::Scope::Step))
                 }),
             ],
         }

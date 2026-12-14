@@ -73,7 +73,7 @@ const OPERATIONS: [Operation; 19] = [
     op("new workout", "o", Needs::Workout, Action::New),
     op("blank workout", "O", Needs::Workout, Action::Blank),
     op("yank", "y", Needs::Plan, Action::Yank),
-    op("paste alongside", "p", Needs::Plan, Action::Paste),
+    op("paste alongside", "p P", Needs::Plan, Action::Paste),
     op("edit steps", "e", Needs::Workout, Action::Steps),
     op("edit as text", "E", Needs::Workout, Action::Text),
     op("rename", "", Needs::Workout, Action::Rename),
@@ -291,41 +291,7 @@ impl Help {
                 (format!("{panel} · {}", o.name), key)
             })
             .collect();
-        entries.extend(
-            [
-                ("Navigation · switch panels", "Tab / Shift-Tab"),
-                ("Navigation · move / change weeks", "hjkl / H L"),
-                ("Navigation · open or zoom / back", "Enter / Esc"),
-                ("Navigation · scroll half page", "Ctrl-D / Ctrl-U"),
-                ("Dashboard · refresh / quit", "R / q"),
-                (
-                    "Display · rows or cards / graph / theme",
-                    "Ctrl-O / Ctrl-G / Ctrl-T",
-                ),
-                ("Plan · select days or weeks", "v / V"),
-                ("Plan · undo / redo / repeat", "u / Ctrl-R / ."),
-                ("Plan · review / send", "W / Enter"),
-                ("Review · expand change / fold week", "Space / z"),
-                ("Step · navigate / type / rename", "hjkl / i / n"),
-                ("Step · increase / decrease / repeat change", "3+ / - / ."),
-                ("Step · add below / above / delete", "a / A / d"),
-                ("Step · select / repeat group", "v / r"),
-                ("Step · copy / paste / reorder", "y / p / J K"),
-                ("Step · first / last / edit text", "gg / G / E"),
-                (
-                    "Step · undo / redo / keep / cancel",
-                    "u / Ctrl-R / Enter / Esc",
-                ),
-                ("Run · cursor / jump / ends", "h l / H L / 0 $"),
-                ("Run · mark range / zoom / clear", "Space / z / Esc"),
-                ("Run · select lap / switch session", "j k / Tab"),
-                ("Run · compare reps / toggle pace targets", "i / t"),
-                ("Picker · navigate / accept", "Ctrl-J K / Enter"),
-                ("Picker · source / filter / favourite", "Tab / Ctrl-F / *"),
-            ]
-            .into_iter()
-            .map(|(a, b)| (a.into(), b.into())),
-        );
+        entries.extend(crate::keys::entries());
         find(
             self.filter.value(),
             entries.iter().map(|(a, b)| format!("{a} {b}")),

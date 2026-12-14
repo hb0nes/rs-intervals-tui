@@ -17,6 +17,13 @@ use crate::{
     settings::Settings,
 };
 
+pub(crate) fn badge(label: &str, role: Color) -> Span<'static> {
+    Span::styled(
+        format!(" {label} "),
+        Style::new().bg(role).fg(Color::Black).bold(),
+    )
+}
+
 const TABLE: u16 = 85;
 pub(crate) const ACTUAL: Color = Color::LightCyan;
 pub(crate) const PLAN: Color = Color::LightBlue;

@@ -24,7 +24,7 @@ use crate::{
     days::Pick,
     detail::{self, Cursor, Load},
     draft::{Change, Draft},
-    external, journal,
+    external, journal, keys,
     library::Folder,
     planner::{Job, Mode, Register, Repeat, Selection, Sent, Writing, letter},
     settings::Settings,
@@ -143,7 +143,7 @@ impl View {
             }
             return true;
         }
-        if key.code == KeyCode::Char('?')
+        if key.code == keys::HELP
             && (matches!(
                 self.mode,
                 Mode::Normal | Mode::Review(_) | Mode::Carry(_) | Mode::Week(_) | Mode::Propose(_)
@@ -159,8 +159,8 @@ impl View {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => return self.quit(),
-                KeyCode::Char('r') if self.on_dashboard() => self.travel(false),
-                KeyCode::Char('d' | 'u') => {
+                keys::REDO if self.on_dashboard() => self.travel(false),
+                keys::PAGE_DOWN | keys::PAGE_UP => {
                     let top = match (&mut self.detail, &mut self.zoom) {
                         (Some(detail), _) => {
                             detail.reps = false;
@@ -170,15 +170,15 @@ impl View {
                         (None, None) => &mut self.dashboard_top,
                     };
                     let step = (self.height / 2).max(1);
-                    *top = if key.code == KeyCode::Char('d') {
+                    *top = if key.code == keys::PAGE_DOWN {
                         top.saturating_add(step)
                     } else {
                         top.saturating_sub(step)
                     };
                 }
-                KeyCode::Char('g') => self.settings.graph = self.settings.graph.next(),
-                KeyCode::Char('t') => self.settings.theme = self.settings.theme.next(),
-                KeyCode::Char('o') if self.detail.is_none() && self.zoom.is_none() => {
+                keys::GRAPH => self.settings.graph = self.settings.graph.next(),
+                keys::THEME => self.settings.theme = self.settings.theme.next(),
+                keys::LAYOUT if self.detail.is_none() && self.zoom.is_none() => {
                     self.settings.cards = !self.settings.cards;
                     self.reveal = Some(Reveal::Panel);
                 }
@@ -186,7 +186,7 @@ impl View {
             }
             return true;
         }
-        if matches!(key.code, KeyCode::Char('r' | 'R')) {
+        if matches!(key.code, keys::REFRESH_ALT | keys::REFRESH) {
             if self.refresh != Refresh::Running {
                 self.refresh = Refresh::Requested;
             }
@@ -202,7 +202,7 @@ impl View {
         }
         self.selection = None;
         match code {
-            KeyCode::Tab | KeyCode::BackTab => {
+            keys::NEXT | keys::PREV => {
                 let forward = code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
                 let first = if self.zoom.is_some() { DAYS + 1 } else { 0 };
                 let count = PANEL_NAMES.len() - first;
@@ -218,7 +218,7 @@ impl View {
                 self.focus = DAYS;
                 self.reveal = Some(Reveal::Panel);
             }
-            KeyCode::Enter if self.focus == DAYS && self.zoom.is_none() => {
+            keys::OPEN if self.focus == DAYS && self.zoom.is_none() => {
                 self.detail = Some(Detail {
                     day: self.day,
                     pair: self.pair,
@@ -235,7 +235,7 @@ impl View {
                     .min(self.report.weeks.len() - len);
                 self.zoom = Some(Zoom { start, len, top: 0 });
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
+            keys::BACK | keys::CLOSE => {
                 if self.zoom.take().is_none() {
                     return self.quit();
                 }
@@ -262,14 +262,14 @@ impl View {
         let mut close = false;
         match key.code {
             KeyCode::Char('q') => close = true,
-            KeyCode::Char('t') => cursor.hide_targets = !cursor.hide_targets,
-            KeyCode::Char('i') => {
+            keys::TARGETS => cursor.hide_targets = !cursor.hide_targets,
+            keys::REPS => {
                 if let Some(y) = detail.frame.comparison {
                     detail.reps = !detail.reps;
                     detail.top = if detail.reps { y } else { 0 }
                 }
             }
-            KeyCode::Char('z') => {
+            keys::ZOOM => {
                 if let Some((a, b)) = cursor.range
                     && a < b
                     && a < end
@@ -301,7 +301,7 @@ impl View {
             KeyCode::Char('L') => cursor.at = (cursor.at + 10 * column).min(last),
             KeyCode::Char('0' | 'g') | KeyCode::Home => cursor.at = first,
             KeyCode::Char('$' | 'G') | KeyCode::End => cursor.at = last,
-            KeyCode::Char(' ') => {
+            keys::MARK => {
                 cursor.lap = None;
                 match cursor.mark.take() {
                     Some(mark) => cursor.range = Some((mark.min(cursor.at), mark.max(cursor.at))),
@@ -534,25 +534,31 @@ impl View {
     fn footer(&self) -> Vec<Line<'static>> {
         let (mut lines, idle) = self.plan_footer();
         if idle {
-            let (label, help) = self.keys();
-            let label = Span::styled(label, Style::new().fg(ACCENT).bold());
-            lines.push(Line::from(vec![label, Span::raw(help)]));
+            let (mode, role, panel, help) = self.keys();
+            lines.push(Line::from(vec![
+                ui::badge(mode, role),
+                Span::styled(panel, Style::new().fg(role).bold()),
+                Span::raw(help),
+            ]));
         }
         lines
     }
 
-    fn keys(&self) -> (String, String) {
+    fn keys(&self) -> (&'static str, Color, String, String) {
         let theme = self.settings.theme.name();
         let date = self.report.date(self.day).format("%a %d %b");
-        let (mode, hints) = if self.detail.is_some() {
-            ("RUN", "Space · z zoom · i reps · t plan")
+        let run_hints;
+        let (mode, role, hints) = if self.detail.is_some() {
+            run_hints = keys::hints(keys::Scope::Run);
+            ("RUN", ui::ACTUAL, run_hints.as_str())
         } else if self.zoom.is_some() {
-            ("ZOOM", "h/l pan · H/L weeks · q back")
+            ("ZOOM", ui::PLAN, "h/l pan · H/L weeks · q back")
         } else {
             (
                 "NORMAL",
+                ACCENT,
                 match self.focus {
-                    0 => "j/k week · Enter days · : commands",
+                    0 => "j/k week · Enter days · :",
                     DAYS => "hjkl · H/L week · e edit · o new · :",
                     _ => "h/l move · Enter zoom",
                 },
@@ -570,12 +576,21 @@ impl View {
             }
         };
         let panel = if self.detail.is_some() {
-            "Detail"
+            String::new()
         } else {
-            PANEL_NAMES[self.focus]
+            format!(
+                "{} · ",
+                if self.focus == 0 {
+                    "Weeks"
+                } else {
+                    PANEL_NAMES[self.focus]
+                }
+            )
         };
         (
-            format!(" {mode}  {panel} · {date} "),
+            mode,
+            role,
+            format!(" {panel}{date} "),
             format!(" {hints} · ? · {state}"),
         )
     }
@@ -892,7 +907,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     let opening = view.detail.is_none();
                     let before = view.settings;
                     if !view.press(key) {
-                        if matches!(view.mode, Mode::Quit) && key.code == KeyCode::Char('s') {
+                        if matches!(view.mode, Mode::Quit) && key.code == keys::SAVE {
                             if let Err(e) = checkpoint
                                 .as_mut()
                                 .ok_or_else(|| io::Error::other("recovery unavailable"))
@@ -1239,6 +1254,60 @@ mod tests {
             .filter(|(_, p)| p.mark != crate::draft::Mark::Deleted)
             .map(|(i, p)| (i, p.session.name.clone()))
             .collect()
+    }
+
+    #[test]
+    fn uppercase_paste_adds_a_separate_workout() {
+        let mut v = big_week();
+        type_keys(&mut v, "\nlyP");
+        let plans = &v.report.calendar[v.day].plans;
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].session.name, plans[1].session.name);
+        assert_ne!(plans[0].key, plans[1].key);
+        type_keys(&mut v, "u");
+        assert_eq!(v.report.calendar[v.day].plans.len(), 1);
+    }
+
+    #[test]
+    fn mode_colours_follow_the_theme_in_a_small_terminal() {
+        for theme in crate::theme::Theme::ALL {
+            let mut view = big_week();
+            view.settings.theme = theme;
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut colours = vec![];
+            for (input, label) in [
+                ("", "NORMAL"),
+                ("\nlv", "VISUAL"),
+                ("\x1be", "STEP"),
+                ("v3r", "SET"),
+                ("\nW", "REVIEW"),
+                ("\x1bq", "QUIT"),
+            ] {
+                type_keys(&mut view, input);
+                terminal
+                    .draw(|f| view.draw(f, &HashMap::new(), true))
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                let text = screen(&terminal);
+                let row = text
+                    .lines()
+                    .position(|line| line.trim_start().starts_with(label))
+                    .unwrap_or_else(|| panic!("{theme:?} {label} {text}"));
+                let badge = &buf[(1, row as u16)];
+                assert_ne!(badge.bg, Color::Reset);
+                assert_ne!(badge.fg, badge.bg);
+                if label == "NORMAL" {
+                    assert_eq!(row, 23);
+                }
+                if label == "REVIEW" {
+                    assert!(!text.contains(":w review"));
+                }
+                if label != "SET" {
+                    assert!(!colours.contains(&badge.bg));
+                    colours.push(badge.bg);
+                }
+            }
+        }
     }
 
     #[test]
