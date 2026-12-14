@@ -247,24 +247,51 @@ impl View {
         };
         let (run, _) = detail::pair_of(&self.report, detail.day, detail.pair);
         let laps = run.map_or(&[][..], |r| &r.laps);
-        let last = detail.frame.samples.saturating_sub(1);
-        let column = (detail.frame.samples / usize::from(detail.frame.graph.max(1))).max(1);
+        let end = detail.frame.samples.saturating_sub(1);
         let cursor = &mut detail.cursor;
+        let (first, last) = cursor
+            .zoom
+            .filter(|&(a, b)| a < b && b <= end)
+            .unwrap_or((0, end));
+        let column = ((last - first + 1) / usize::from(detail.frame.graph.max(1))).max(1);
         let mut close = false;
         match key.code {
             KeyCode::Char('q') => close = true,
+            KeyCode::Char('t') => cursor.hide_targets = !cursor.hide_targets,
+            KeyCode::Char('i') => {
+                if let Some(y) = detail.frame.comparison {
+                    detail.top = if detail.top > 0 { 0 } else { y }
+                }
+            }
+            KeyCode::Char('z') => {
+                if let Some((a, b)) = cursor.range
+                    && a < b
+                    && a < end
+                {
+                    cursor.zoom = Some((a, b.min(end)));
+                    cursor.at = cursor.at.clamp(a, b.min(end));
+                    detail.top = 0;
+                }
+            }
+            KeyCode::Esc if cursor.zoom.is_some() => {
+                cursor.zoom = None;
+                detail.top = 0;
+            }
             KeyCode::Esc if cursor.span().is_none() => close = true,
             KeyCode::Esc => {
                 *cursor = Cursor {
                     at: cursor.at,
+                    hide_targets: cursor.hide_targets,
                     ..Cursor::default()
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => cursor.at = cursor.at.saturating_sub(column),
+            KeyCode::Char('h') | KeyCode::Left => {
+                cursor.at = cursor.at.saturating_sub(column).max(first)
+            }
             KeyCode::Char('l') | KeyCode::Right => cursor.at = (cursor.at + column).min(last),
-            KeyCode::Char('H') => cursor.at = cursor.at.saturating_sub(10 * column),
+            KeyCode::Char('H') => cursor.at = cursor.at.saturating_sub(10 * column).max(first),
             KeyCode::Char('L') => cursor.at = (cursor.at + 10 * column).min(last),
-            KeyCode::Char('0' | 'g') | KeyCode::Home => cursor.at = 0,
+            KeyCode::Char('0' | 'g') | KeyCode::Home => cursor.at = first,
             KeyCode::Char('$' | 'G') | KeyCode::End => cursor.at = last,
             KeyCode::Char(' ') => {
                 cursor.lap = None;
@@ -286,6 +313,8 @@ impl View {
                 };
                 *cursor = Cursor {
                     at: laps[n].start,
+                    hide_targets: cursor.hide_targets,
+                    zoom: None,
                     mark: None,
                     range: Some((laps[n].start, laps[n].end)),
                     lap: Some(n),
@@ -507,7 +536,7 @@ impl View {
         let theme = self.settings.theme.name();
         let date = self.report.date(self.day).format("%a %d %b");
         let (mode, hints) = if self.detail.is_some() {
-            ("RUN", "h/l cursor · Space range · j/k laps · q back")
+            ("RUN", "Space · z zoom · i reps · t plan")
         } else if self.zoom.is_some() {
             ("ZOOM", "h/l pan · H/L weeks · q back")
         } else {
@@ -568,6 +597,9 @@ impl View {
             );
             open.frame = info;
             if info.samples > 0 {
+                if open.cursor.zoom.is_some_and(|(_, b)| b >= info.samples) {
+                    open.cursor.zoom = None;
+                }
                 open.cursor.at = open.cursor.at.min(info.samples - 1);
             }
             open.top = open.top.min(source.area.height.saturating_sub(height));
@@ -1729,6 +1761,33 @@ mod tests {
         ui::text(terminal.backend().buffer(), false)
     }
 
+    #[test]
+    fn zoom_uses_original_time_and_stops_at_selection_edges() {
+        let report = crate::detail::tests::report();
+        let mut v = View::new(report, Settings::default());
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let streams = HashMap::from([(
+            "i217772515".into(),
+            Load::Ready(crate::detail::tests::streams()),
+        )]);
+        type_keys(&mut v, "\n\n");
+        t.draw(|f| v.draw(f, &streams, true)).unwrap();
+        type_keys(&mut v, "jjz0h");
+        assert_eq!(v.detail.as_ref().unwrap().cursor.at, 660);
+        type_keys(&mut v, "$l");
+        assert_eq!(v.detail.as_ref().unwrap().cursor.at, 960);
+        t.draw(|f| v.draw(f, &streams, true)).unwrap();
+        let text = screen(&t);
+        assert!(
+            text.contains("ZOOM") && text.contains("11:00") && text.contains("16:00"),
+            "{text}"
+        );
+        type_keys(&mut v, "\x1bi");
+        t.draw(|f| v.draw(f, &streams, true)).unwrap();
+        assert!(screen(&t).contains("matched work laps"));
+        type_keys(&mut v, "i\x1b");
+        assert!(v.detail.as_ref().unwrap().cursor.range.is_none());
+    }
     #[test]
     fn days_panel_opens_a_day_and_measures_marked_ranges_and_laps() {
         let report = crate::detail::tests::report();

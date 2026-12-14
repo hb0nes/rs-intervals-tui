@@ -40,6 +40,8 @@ In a day:
 
 - `h` / `l`: move the cursor through the run; `H` / `L` jump ten steps; `0` / `$` go to the start or end.
 - `Space`: mark a point, then mark another to measure time, distance, pace, and average and maximum heart rate between them.
+- `z` zooms both charts to a completed range or lap. The time axis stays relative to run start. Esc zooms out before clearing the selection.
+- `t` toggles shaded pace targets on paired runs. `i` jumps between the rep comparison and charts. The comparison uses recorded work laps in Z3 or above if their count matches the set and each duration is within 25% of the prescribed rep. Otherwise it labels the windows as scheduled from run start, including elapsed pauses. The delta is seconds per km outside the target, negative for faster. Missing and partial intervals are marked separately. The detected lap table remains independent.
 - `j` / `k`: step through laps; each lap's range is highlighted and measured.
 - `Tab`: switch between sessions on days with more than one.
 - `Esc`: clear the range, or go back when there is none.

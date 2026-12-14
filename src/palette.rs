@@ -319,6 +319,7 @@ impl Help {
                 ("Run · cursor / jump / ends", "h l / H L / 0 $"),
                 ("Run · mark range / zoom / clear", "Space / z / Esc"),
                 ("Run · select lap / switch session", "j k / Tab"),
+                ("Run · compare reps / toggle pace targets", "i / t"),
                 ("Picker · navigate / accept", "Ctrl-J K / Enter"),
                 ("Picker · source / filter / favourite", "Tab / Ctrl-F / *"),
             ]

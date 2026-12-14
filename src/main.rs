@@ -18,6 +18,7 @@ mod script;
 mod settings;
 mod sheet;
 mod steps;
+mod targets;
 mod theme;
 mod ui;
 mod workout;

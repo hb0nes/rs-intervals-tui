@@ -21,6 +21,8 @@ pub enum Load {
 
 #[derive(Clone, Copy, Default)]
 pub struct Cursor {
+    pub zoom: Option<(usize, usize)>,
+    pub hide_targets: bool,
     pub at: usize,
     pub mark: Option<usize>,
     pub range: Option<(usize, usize)>,
@@ -39,6 +41,7 @@ impl Cursor {
 /// What the key handler needs from the last frame.
 #[derive(Clone, Copy, Default)]
 pub struct Frame {
+    pub comparison: Option<u16>,
     pub graph: u16,
     pub samples: usize,
 }
@@ -82,6 +85,15 @@ pub fn render(
         Some(Load::Ready(streams)) => Some(streams),
         _ => None,
     };
+    let windows = match (run, plan, streams) {
+        (Some(r), Some(p), Some(s)) if r.plan.is_some() && p.done => {
+            let mut windows = crate::targets::windows(&p.steps, &report.zones, s);
+            crate::targets::align(&mut windows, &r.laps, s);
+            windows
+        }
+        _ => vec![],
+    };
+    let compare_height = crate::targets::height(&windows);
     let laps_height = run
         .filter(|r| !r.laps.is_empty())
         .map_or(0, |r| r.laps.len() as u16 + 3);
@@ -102,8 +114,12 @@ pub fn render(
     } else {
         0
     };
-    let total =
-        1 + run_height + laps_height + plan_height + u16::from(run.is_none() && plan.is_none());
+    let total = 1
+        + run_height
+        + compare_height
+        + laps_height
+        + plan_height
+        + u16::from(run.is_none() && plan.is_none());
     let mut buf = Buffer::empty(Rect::new(0, 0, width, total.max(height)));
     let mut frame = Frame::default();
 
@@ -144,10 +160,30 @@ pub fn render(
         summary(run, Rect::new(0, y, width, 3), &mut buf);
         y += 3;
         let area = Rect::new(0, y, width, charts_height);
-        frame = charts(run, load, cursor, &report.zones, style, area, &mut buf);
+        frame = charts(
+            run,
+            load,
+            cursor,
+            (&report.zones, &windows),
+            style,
+            area,
+            &mut buf,
+        );
         y += charts_height;
         range(run, streams, cursor, Rect::new(0, y, width, 4), &mut buf);
         y += 4;
+        if compare_height > 0
+            && let Some(s) = streams
+        {
+            frame.comparison = Some(y);
+            crate::targets::compare(
+                &mut buf,
+                Rect::new(0, y, width, compare_height),
+                &windows,
+                s,
+            );
+            y += compare_height;
+        }
         if laps_height > 0 {
             laps(
                 run,
@@ -227,11 +263,12 @@ struct Bucket {
     hr: Option<f64>,
 }
 
-fn buckets(streams: &Streams, count: usize) -> Vec<Bucket> {
-    let t0 = streams.time[0];
-    let span = (streams.time[streams.len() - 1] - t0).max(1.0);
+fn buckets(streams: &Streams, count: usize, (first, last): (usize, usize)) -> Vec<Bucket> {
+    let t0 = streams.time[first];
+    let span = (streams.time[last] - t0).max(1.);
+    let count = count.min(last - first + 1);
     let mut sums = vec![[0.0; 4]; count];
-    for i in 0..streams.len() {
+    for i in first..=last {
         let b = (((streams.time[i] - t0) / span * count as f64) as usize).min(count - 1);
         if let Some(speed) = streams.speed[i] {
             sums[b][0] += speed;
@@ -326,12 +363,23 @@ fn charts(
     run: &Run,
     load: Option<&Load>,
     cursor: &Cursor,
-    zones: &Zones,
+    (zones, windows): (&Zones, &[crate::targets::Window]),
     style: graph::Style,
     area: Rect,
     buf: &mut Buffer,
 ) -> Frame {
-    let block = panel("Pace · min/km");
+    let mut title = "Pace · min/km".to_string();
+    if cursor.zoom.is_some() {
+        title.push_str(" · ZOOM")
+    }
+    if !windows.is_empty() && !cursor.hide_targets && area.width >= 53 {
+        title.push_str(if crate::targets::matched(windows) {
+            " · targets on work laps"
+        } else {
+            " · shaded plan from start"
+        })
+    }
+    let block = panel(&title);
     let inner = block.inner(area);
     block.render(area, buf);
     let streams = match load {
@@ -381,15 +429,25 @@ fn charts(
     Paragraph::new(Line::styled(" Heart rate · bpm ", Style::new().bold()))
         .render(Rect::new(area.x + 1, divider, 20, 1), buf);
 
-    let t0 = streams.time[0];
-    let span = (streams.time[streams.len() - 1] - t0).max(1.0);
-    let points = buckets(streams, usize::from(graph.max(1)) * 2);
+    let (first, last) = cursor
+        .zoom
+        .filter(|&(a, b)| a < b && b < streams.len())
+        .unwrap_or((0, streams.len() - 1));
+    let t0 = streams.time[first];
+    let offset = t0 - streams.time[0];
+    let span = (streams.time[last] - t0).max(1.);
+    let points = buckets(streams, usize::from(graph.max(1)) * 2, (first, last));
 
     let mut speeds: Vec<f64> = points.iter().filter_map(|b| b.speed).collect();
     if !speeds.is_empty() {
         let (lo, hi) = (percentile(&mut speeds, 0.05), percentile(&mut speeds, 0.97));
         let pad = ((hi - lo) * 0.08).max(0.15);
-        let bounds = [lo - pad, hi + pad];
+        let bounds = [(lo - pad).max(0.3), hi + pad];
+        let bounds = if cursor.hide_targets {
+            bounds
+        } else {
+            crate::targets::include_targets(bounds, offset, span, windows)
+        };
         let series = segments(points.iter().map(|b| {
             let speed = b.speed.map(|s| s.clamp(bounds[0], bounds[1]));
             (
@@ -399,6 +457,9 @@ fn charts(
             )
         }));
         plot(pace_area, buf, style, span, bounds, &series, ACTUAL);
+        if !cursor.hide_targets {
+            crate::targets::shade(buf, pace_area, bounds, offset, span, windows);
+        }
         let (fast, slow) = (1_000.0 / bounds[1], 1_000.0 / bounds[0]);
         let step = if slow - fast > 240.0 { 60.0 } else { 30.0 };
         let labels: Vec<_> = (0..)
@@ -432,7 +493,7 @@ fn charts(
     }
 
     let column = |i: usize| {
-        let t = streams.time[i.min(streams.len() - 1)] - t0;
+        let t = streams.time[i.clamp(first, last)] - t0;
         pace_area.x + (t / span * f64::from(graph.saturating_sub(1))).round() as u16
     };
     let rows = (pace_area.y..pace_area.bottom()).chain(hr_area.y..hr_area.bottom());
@@ -474,7 +535,7 @@ fn charts(
 
     let labels = Rect::new(pace_area.x, axis + 1, graph, 1);
     for k in 0..=4u16 {
-        let text = clock_long(span * f64::from(k) / 4.0);
+        let text = clock_long(offset + span * f64::from(k) / 4.0);
         let len = text.chars().count() as u16;
         let x = pace_area.x + graph.saturating_sub(1) * k / 4;
         let x = match k {
@@ -489,7 +550,7 @@ fn charts(
 
     let i = cursor.at.min(streams.len() - 1);
     let mut readout = vec![Span::styled(
-        format!("◆ {}", clock_long(streams.time[i] - t0)),
+        format!("◆ {}", clock_long(streams.time[i] - streams.time[0])),
         Style::new().fg(ACCENT).bold(),
     )];
     if let Some(speed) = streams.speed[i] {
@@ -508,10 +569,12 @@ fn charts(
     if let Some(c) = streams.cadence[i].filter(|&c| c > 0.0) {
         readout.push(Span::styled(format!("  {c:.0} spm"), MUTED));
     }
-    let hint = if cursor.mark.is_some() {
+    let hint = if cursor.zoom.is_some() && cursor.mark.is_none() {
+        Span::styled("Esc zoom out ", ACCENT)
+    } else if cursor.mark.is_some() {
         Span::styled("Space ends the range ", ORANGE)
     } else if cursor.range.is_some() {
-        Span::styled("Esc clears ", MUTED)
+        Span::styled("z zoom · Esc clear ", MUTED)
     } else {
         Span::styled("Space marks a range ", MUTED)
     };
@@ -520,6 +583,7 @@ fn charts(
     Paragraph::new(Line::from(hint).right_aligned()).render(row, buf);
     Frame {
         graph,
+        comparison: None,
         samples: streams.len(),
     }
 }
