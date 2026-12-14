@@ -143,12 +143,19 @@ impl Script {
     pub fn put_size(&mut self, piece: &Piece, size: Size) {
         let old = &self.lines[piece.line][piece.size_at.clone()];
         let number = old.strip_suffix(['m', 'M']).unwrap_or_default();
+        if piece.size == size {
+            return;
+        }
         let minutes = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
         let text = match size {
             Size::Secs(secs) if minutes && secs % 60 == 0 => format!("{}m", secs / 60),
             _ => show_size(size),
         };
         self.put(piece.line, piece.size_at.clone(), &text);
+    }
+
+    pub fn put_distance(&mut self, piece: &Piece, text: &str) {
+        self.put(piece.line, piece.size_at.clone(), text);
     }
 
     /// Sets a step's pace, also where it had none.
@@ -474,8 +481,8 @@ pub fn show_size(size: Size) -> String {
             let shown = parts.iter().filter(|(n, _)| *n > 0);
             shown.map(|(n, unit)| format!("{n}{unit}")).collect()
         }
-        Size::Meters(m) if m >= 1_000.0 => format!("{}km", (m / 10.0).round() / 100.0),
-        Size::Meters(m) => format!("{m:.0}mtr"),
+        Size::Meters(m) if m >= 1000. && m.fract() == 0. => format!("{}km", m / 1000.),
+        Size::Meters(m) => format!("{m}mtr"),
     }
 }
 

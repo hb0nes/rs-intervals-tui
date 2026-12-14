@@ -25,6 +25,7 @@ use crate::{
 };
 
 /// What a new workout and a new step start as.
+pub const DEFAULT_NAME: &str = "Easy 30m";
 pub const STEADY: &str = "- 30m 70-76% Pace";
 const REST: &str = "- 1m 1-60% Pace intensity=rest";
 const NO_PACE: &str = "No pace to adjust · i types one · E edits the text";
@@ -258,9 +259,14 @@ impl Editor {
             KeyCode::Esc if self.anchor.take().is_some() || n > 0 || gg => return Pressed::Stay,
             KeyCode::Esc | KeyCode::Char('q') => return Pressed::Drop,
             keys::EXPAND if self.group.is_some() => {
+                let group = self.group.take().unwrap();
+                if self.at >= group.rows.end {
+                    self.at += group.rows.len() * (group.count - 1);
+                }
                 self.script = Script::parse(&self.event.description);
-                self.group = None;
-                self.origin = (self.event.name.clone(), self.script.clone());
+                if !self.default_name() {
+                    self.origin = (self.event.name.clone(), self.script.clone());
+                }
                 self.anchor = None;
             }
             keys::LESS | keys::MORE if self.group.is_some() => {
@@ -307,8 +313,11 @@ impl Editor {
             }
             KeyCode::Enter => return Pressed::Keep,
             keys::TEXT => return Pressed::Text,
-            KeyCode::Char('j') => self.at += 1,
-            KeyCode::Char('k') => self.at = self.at.saturating_sub(1),
+            KeyCode::Char(c @ ('j' | 'k')) => {
+                let len = self.rows().len();
+                let by = n.max(1) as usize % len;
+                self.at = (self.at + if c == 'j' { by } else { len - by }) % len;
+            }
             KeyCode::Char('h') => self.pace = false,
             KeyCode::Char('l') => self.pace = true,
             keys::INCREASE | KeyCode::Char('=') => self.adjust_many(1, n.max(1)),
@@ -319,15 +328,15 @@ impl Editor {
             }
             keys::ADD => self.add(),
             keys::GROUP => self.repeat(),
-            KeyCode::Char('d') => {
-                self.yank_steps(false);
-                self.notice = None;
-                self.delete()
-            }
+            keys::DELETE => self.delete(),
             _ => {}
         }
         self.update(zones);
         Pressed::Stay
+    }
+
+    fn default_name(&self) -> bool {
+        self.fresh && self.origin.0 == DEFAULT_NAME && self.origin.1.text() == STEADY
     }
 
     /// Takes the text's numbers over into the workout, and the name along with them.
@@ -344,7 +353,23 @@ impl Editor {
             self.base.with_text(text, zones)
         };
         let mut name = follow(&self.origin.0, &self.origin.1, &self.script);
-        if let Some(g) = &self.group
+        if self.default_name() {
+            let size = if self.rows().len() == 1 {
+                let piece = self.piece(0, 0);
+                self.script.lines[piece.line][piece.size_at.clone()].to_owned()
+            } else if event.metrics.secs > 0. {
+                crate::script::show_size(Size::Secs(event.metrics.secs.round() as u32))
+            } else {
+                String::new()
+            };
+            let kind =
+                if self.rows().len() == 1 && event.metrics.zones[2..].iter().sum::<f64>() == 0. {
+                    "Easy"
+                } else {
+                    "Run"
+                };
+            name = format!("{kind} {size}").trim_end().to_owned();
+        } else if let Some(g) = &self.group
             && g.blocks
             && let Row::Reps(b) = self.rows()[g.rows.start]
         {
@@ -406,7 +431,7 @@ impl Editor {
                 }
                 if self.script.lines[a..=last]
                     .iter()
-                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with('-'))
+                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with(['-', '*']))
                 {
                     return None;
                 }
@@ -421,7 +446,6 @@ impl Editor {
             return;
         };
         let lines = self.script.lines[range.clone()].to_vec();
-        self.register = Some((block, lines));
         if delete {
             let mut script = self.script.clone();
             let full = script.blocks.iter().position(|b| {
@@ -443,6 +467,7 @@ impl Editor {
         } else {
             self.notice = Some("Yanked · p paste".into());
         }
+        self.register = Some((block, lines));
         self.anchor = None;
     }
     fn paste_steps(&mut self) {
@@ -695,8 +720,16 @@ impl Editor {
             Row::Step(b, s) => {
                 let piece = self.piece(b, s).clone();
                 // A number alone is minutes, the unit of nearly every step.
-                if let Some(size) = size(text).or_else(|| size(&format!("{text}m"))) {
-                    self.script.put_size(&piece, size);
+                if let Some(size) = size(text).or_else(|| {
+                    text.bytes()
+                        .all(|c| c.is_ascii_digit())
+                        .then(|| size(&format!("{text}m")))
+                        .flatten()
+                }) {
+                    match size {
+                        Size::Meters(_) => self.script.put_distance(&piece, text),
+                        Size::Secs(_) => self.script.put_size(&piece, size),
+                    };
                     return true;
                 }
                 format!("\"{text}\" isn't a duration like 12m, 1m30s or 2km")
@@ -746,19 +779,15 @@ impl Editor {
     }
 
     fn delete(&mut self) {
-        match self.row() {
-            Row::Step(b, s) if self.script.blocks[b].steps.len() > 1 => {
-                let line = self.piece(b, s).line;
-                self.script.remove(line..line + 1);
-            }
-            Row::Reps(b) | Row::Step(b, _) if self.script.blocks.len() > 1 => {
-                self.script.remove_block(b);
-            }
-            _ => {
-                let text = "The last step stays · Esc, then d deletes the workout";
-                self.notice = Some(text.into());
-            }
+        if let Row::Step(b, _) = self.row()
+            && self.script.blocks[b].steps.len() == 1
+            && self.script.blocks[b].reps.is_some()
+            && self.script.blocks.len() > 1
+        {
+            // The final child removes the heading too. Preserve both for paste.
+            self.at -= 1;
         }
+        self.yank_steps(true);
     }
 
     /// What the keys do, or what is being typed.
@@ -794,6 +823,8 @@ impl Editor {
                             "g".into()
                         } else if self.count > 0 {
                             self.count.to_string()
+                        } else if matches!(self.row(), Row::Reps(_)) {
+                            "reps".into()
                         } else if self.pace {
                             "pace".into()
                         } else {
@@ -839,6 +870,10 @@ impl Editor {
             let mut lit = 0;
             if let Row::Step(b, s) = *row {
                 let piece = self.piece(b, s);
+                let raw = &self.script.lines[piece.line][piece.size_at.clone()];
+                if raw.to_ascii_lowercase().ends_with("mi") {
+                    text.spans[1] = Span::raw(format!("{raw:>7}  "));
+                }
                 if piece.pace().is_none() {
                     let rest = self.script.lines[piece.line][piece.size_at.end..].trim();
                     let rest = if rest.is_empty() { "–" } else { rest };
@@ -946,7 +981,7 @@ impl Editor {
     /// Time, distance and load, with what they were.
     fn totals(&self) -> Line<'static> {
         let (old, new) = (&self.base.metrics, &self.event.metrics);
-        let km = |meters: f64| format!("{:.1} km", meters / 1_000.0);
+        let km = detail::distance;
         let load = |load: Option<f64>| load.map_or("L?".into(), |l| format!("L{l:.0}"));
         let pairs = [
             (clock(old.secs), clock(new.secs)),
@@ -994,12 +1029,12 @@ fn resized(size: Size, role: Role, by: i32) -> Size {
                 _ if secs < 60 || (secs == 60 && by < 0) => 5,
                 _ => 60,
             };
-            Size::Secs(secs.saturating_add_signed(by * step).max(5))
+            Size::Secs(secs.saturating_add_signed(by * step).max(5.min(secs)))
         }
         Size::Meters(meters) => {
             let small = meters < 1_000.0 || (meters == 1_000.0 && by < 0);
             let step = if small { 100.0 } else { 500.0 };
-            Size::Meters((meters + f64::from(by) * step).max(100.0))
+            Size::Meters((meters + f64::from(by) * step).max(100.0_f64.min(meters)))
         }
     }
 }
@@ -1104,6 +1139,54 @@ mod tests {
         assert_eq!(e.event.description, "- 45m 70-75% Pace 71% HR");
     }
 
+    #[test]
+    fn blank_workout_title_tracks_the_entered_units_and_expanded_duration() {
+        let mut e = editor(DEFAULT_NAME, STEADY);
+        e.fresh = true;
+        press(&mut e, "i<<<1mi\n");
+        assert_eq!(e.event.name, "Easy 1mi");
+        press(&mut e, "i<<<5m\nrv3r");
+        assert_eq!(e.event.name, "Run 36m");
+        press(&mut e, "f+");
+        assert_eq!(e.event.name, "Run 42m");
+        press(&mut e, "n<<<<<<<Hills\n+");
+        assert_eq!(e.event.name, "Hills");
+    }
+    #[test]
+    fn duration_edits_preserve_distance_units_and_small_steps() {
+        let mut e = editor("Mile", "- 1mi 75% Pace");
+        press(&mut e, "i\n");
+        assert_eq!(e.event.description, "- 1mi 75% Pace");
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        e.draw(&zones(), &mut buf, area);
+        assert!(crate::ui::text(&buf, false).contains("1mi"));
+        press(&mut e, "i<<<1.005km\n");
+        assert_eq!(e.event.description, "- 1.005km 75% Pace");
+        press(&mut e, "i<<<<<<<50mtr\n-");
+        assert_eq!(e.event.description, "- 50mtr 75% Pace");
+        e.draw(&zones(), &mut buf, area);
+        assert!(crate::ui::text(&buf, false).contains("50 m"));
+        let mut e = editor("Run", "* 3s 90% Pace\n* 10s 60% Pace");
+        press(&mut e, "-vj3r");
+        assert!(e.event.description.contains("3x\n* 3s"));
+    }
+    #[test]
+    fn step_motion_expansion_and_deleted_registers_follow_the_cursor() {
+        let mut e = editor("Run", "2x\n- 5m 95% Pace\n\n- 2m 60% Pace");
+        press(&mut e, "k");
+        assert_eq!(e.at, 2);
+        press(&mut e, "j2j");
+        assert_eq!(e.at, 2);
+        press(&mut e, "ggv3rGf");
+        assert_eq!(e.at, 6);
+        press(&mut e, "ugg");
+        assert_eq!(e.at, 0);
+        let mut e = editor("Run", "2x\n- 5m 95% Pace\n\n- 2m 60% Pace");
+        press(&mut e, "jddp");
+        assert_eq!(e.script.blocks.len(), 2);
+        assert_eq!(e.script.blocks[1].count(), 2);
+    }
     #[test]
     fn repeat_limit_is_shared_by_typing_and_adjustments() {
         let mut low = editor("Recovery", "- 1m 10-11% Pace");

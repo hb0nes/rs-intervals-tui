@@ -22,7 +22,7 @@ use crate::{
     operations::{self, Kind, OtherWeek, Proposal},
     palette::{self, Action, Palette},
     sheet::{self, Conflicts, Row},
-    steps::{Editor, Pressed, STEADY},
+    steps::{DEFAULT_NAME, Editor, Pressed, STEADY},
     ui::{self, DAYS, HARD, MUTED, ORANGE, signed},
     workout::{PlanEvent, PlanKey},
 };
@@ -395,7 +395,7 @@ impl View {
             key: PlanKey::New(Uuid::new_v4()),
             start: from.date.into(),
             sport: "Run".into(),
-            name: "Easy 30m".into(),
+            name: DEFAULT_NAME.into(),
             ..PlanEvent::default()
         }
         .with_text(STEADY.into(), &self.base.zones);

@@ -112,7 +112,10 @@ fn has_work(block: &Block) -> bool {
 fn main(block: &Block) -> u64 {
     let counts = |role| matches!(role, Role::Work | Role::Steady);
     let steps = block.steps.iter().filter(|p| counts(p.role));
-    u64::from(block.count()) * steps.map(|p| p.size.weight()).sum::<u64>()
+    steps
+        .map(|p| p.size.weight())
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(u64::from(block.count()))
 }
 
 impl Size {
@@ -130,8 +133,13 @@ impl Size {
 
     fn plus(self, n: i32, secs: i32, meters: f64) -> Self {
         match self {
-            Self::Secs(old) => Self::Secs(old.saturating_add_signed(n * secs).max(60)),
-            Self::Meters(old) => Self::Meters((old + f64::from(n) * meters).max(100.0)),
+            Self::Secs(old) => Self::Secs(
+                old.saturating_add_signed(n.saturating_mul(secs))
+                    .max(60.min(old)),
+            ),
+            Self::Meters(old) => {
+                Self::Meters((old + f64::from(n) * meters).max(100.0_f64.min(old)))
+            }
         }
     }
 }
@@ -141,7 +149,10 @@ impl Size {
 fn nearest(size: Size, percent: u32, grid: u32, least: u32) -> Size {
     match size {
         Size::Secs(old) => {
-            let scaled = (old * percent + 50 * grid) / (100 * grid) * grid;
+            let scaled = (u64::from(old) * u64::from(percent) + 50 * u64::from(grid))
+                / (100 * u64::from(grid))
+                * u64::from(grid);
+            let scaled = u32::try_from(scaled).unwrap_or(u32::MAX);
             let new = scaled.max(least);
             Size::Secs(if percent < 100 {
                 new.min(old)
@@ -151,7 +162,12 @@ fn nearest(size: Size, percent: u32, grid: u32, least: u32) -> Size {
         }
         Size::Meters(old) => {
             let scaled = (old * f64::from(percent) / 10_000.0).round() * 100.0;
-            Size::Meters(scaled.max(100.0))
+            let new = scaled.max(100.0);
+            Size::Meters(if percent < 100 {
+                new.min(old)
+            } else {
+                new.max(old)
+            })
         }
     }
 }
@@ -207,11 +223,11 @@ fn steady(script: &Script) -> Vec<Size> {
 }
 
 fn total(script: &Script) -> Option<Size> {
-    let mut secs = 0;
+    let mut secs = 0u32;
     for block in &script.blocks {
         for step in &block.steps {
             match step.size {
-                Size::Secs(n) => secs += block.count() * n,
+                Size::Secs(n) => secs = secs.checked_add(block.count().checked_mul(n)?)?,
                 Size::Meters(_) => return None,
             }
         }
@@ -322,6 +338,24 @@ pub(crate) mod tests {
         assert_eq!(load, 236.0);
     }
 
+    #[test]
+    fn short_steps_and_large_durations_preserve_direction() {
+        for old in [1., 50., 99., 125., 175., 1005., 1609.34] {
+            for p in [30, 70, 95, 105, 110, 200] {
+                let Size::Meters(new) = nearest(Size::Meters(old), p, 5, 5) else {
+                    panic!()
+                };
+                assert!(if p < 100 { new <= old } else { new >= old });
+            }
+        }
+        assert_eq!(Size::Secs(25).plus(-1, 300, 100.), Size::Secs(25));
+        assert_eq!(Size::Meters(25.).plus(-1, 300, 100.), Size::Meters(25.));
+        assert_eq!(
+            nearest(Size::Secs(u32::MAX), 200, 60, 60),
+            Size::Secs(u32::MAX)
+        );
+        assert!(total(&Script::parse("99x\n- 999999m 85% Pace")).is_none());
+    }
     #[test]
     fn rounding_never_goes_the_wrong_way() {
         let z = zones();

@@ -787,7 +787,17 @@ fn workout(plan: &Planned, zones: &Zones, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// A step as label, duration, percent of threshold, pace and zone; a repeat as its label only.
+/// Keep short steps readable to the nearest metre.
+pub(crate) fn distance(meters: f64) -> String {
+    let m = meters.round();
+    if m < 1000. || m % 10. != 0. {
+        format!("{m} m")
+    } else {
+        format!("{} km", m / 1000.)
+    }
+}
+
+/// A step's label, duration, target and zone, or just a repeat count.
 pub fn step_line(step: &Step, zones: &Zones) -> Line<'static> {
     if step.reps.is_some() {
         return Line::from(Span::styled(
@@ -796,10 +806,7 @@ pub fn step_line(step: &Step, zones: &Zones) -> Line<'static> {
         ));
     }
     let (percent, paces) = target(step, zones);
-    let amount = step.meters.map_or_else(
-        || clock_long(step.secs),
-        |m| format!("{:.1} km", m / 1_000.0),
-    );
+    let amount = step.meters.map_or_else(|| clock_long(step.secs), distance);
     let zone = step.zone.unwrap_or(0);
     let width = 13 - 2 * usize::from(step.depth.min(6));
     Line::from(vec![
@@ -868,6 +875,12 @@ pub(crate) mod tests {
         )
     }
 
+    #[test]
+    fn step_distances_do_not_round_short_reps_to_tenths_of_a_kilometre() {
+        assert_eq!(distance(50.), "50 m");
+        assert_eq!(distance(1005.), "1005 m");
+        assert_eq!(distance(1250.), "1.25 km");
+    }
     #[test]
     fn detail_shows_summary_charts_range_and_laps() {
         let report = report();
