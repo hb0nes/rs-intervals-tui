@@ -524,7 +524,13 @@ pub(crate) struct Workout {
 pub const EXTRA: [&str; 5] = ["target", "indoor", "color", "tags", "sub_type"];
 
 impl Workout {
-    fn day(&self) -> Result<NaiveDate> {
+    pub(crate) fn is_workout(&self) -> bool {
+        self.rest
+            .get("category")
+            .and_then(|v| v.as_str())
+            .is_none_or(|v| v == "WORKOUT")
+    }
+    pub(crate) fn day(&self) -> Result<NaiveDate> {
         NaiveDate::parse_from_str(
             self.start_date_local.get(..10).unwrap_or_default(),
             "%Y-%m-%d",

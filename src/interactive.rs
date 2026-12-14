@@ -471,8 +471,7 @@ impl View {
         if shift != 0 {
             self.selection = None;
         }
-        self.draft
-            .settle(&fresh.events, |date| fresh.day_index(date).is_some());
+        self.draft.settle(&fresh.events);
         self.report = fresh.drafted(&self.draft.changes);
         self.base = fresh;
         let days = self.report.days.len();
@@ -825,9 +824,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
             }) {
             Ok((file, changes)) => {
                 view.draft = changes;
-                view.draft.settle(&view.base.events, |date| {
-                    view.base.day_index(date).is_some()
-                });
+                view.draft.settle(&view.base.events);
                 if view.draft.recoverable() {
                     view.mode = Mode::Recover;
                 }

@@ -1275,6 +1275,9 @@ impl View {
             &review.conflicts,
             &review.folds,
         );
+        let already_deleted = list.get(review.at).and_then(|r| r.0).is_some_and(|k| {
+            changes[&k].now.is_none() && matches!(review.conflicts.get(&k), Some(None))
+        });
         let list_locked = list
             .get(review.at)
             .and_then(|r| r.0)
@@ -1295,7 +1298,9 @@ impl View {
             _ if !review.conflicts.is_empty() => {
                 rows.push(Row::default());
                 rows.push(sheet::warning("Changed on Intervals.icu too", HARD));
-                if list_locked {
+                if already_deleted {
+                    "Already deleted · t dismiss change · Esc back".into()
+                } else if list_locked {
                     "Completed · t keep server version · Esc back".into()
                 } else {
                     "o keep yours · t take theirs · j/k move · Esc back".into()

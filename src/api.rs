@@ -127,17 +127,21 @@ impl Api {
         let days = || {
             changes
                 .values()
-                .filter_map(|c| c.base.as_ref().or(c.now.as_ref()))
+                .flat_map(|c| c.base.iter().chain(&c.now))
                 .map(PlanEvent::day)
         };
         let (Some(first), Some(last)) = (days().min(), days().max()) else {
             return Ok(BTreeMap::new());
         };
-        let events: Vec<Workout> = self.get(&format!(
-            "athlete/0/events?oldest={first}&newest={last}&category=WORKOUT"
-        ))?;
+        let events: Vec<Workout> =
+            self.get(&format!("athlete/0/events?oldest={first}&newest={last}"))?;
         let mut there = BTreeMap::new();
+        let mut counts = BTreeMap::new();
         for mut event in events {
+            *counts.entry(event.day()?).or_insert(0usize) += 1;
+            if !event.is_workout() {
+                continue;
+            }
             let event = zones.plan_event(&mut event)?;
             ensure!(
                 !event
@@ -153,13 +157,37 @@ impl Api {
                 Some(event) => Some(event),
                 None => self.event(base.key, zones)?,
             };
-            let same = theirs
-                .as_ref()
-                .is_some_and(|t| !t.paired && t.updated == base.updated && t.paired == base.paired);
-            // Deleted here and gone there is no conflict: sending it deletes nothing.
-            let gone = theirs.is_none() && changes[&base.key].now.is_none();
-            if !same && !gone {
+            let same = theirs.as_ref().is_some_and(|t| {
+                !t.paired && !base.paired && t.updated == base.updated && t.same(base)
+            });
+            if !same {
                 out.insert(base.key, theirs);
+            }
+        }
+        if out.is_empty() {
+            // The server checks its daily limit on each write. Creations
+            // precede moves, and later deletions cannot free a slot early.
+            let (new, existing): (Vec<_>, Vec<_>) =
+                changes.values().partition(|c| c.base.is_none());
+            for change in new.into_iter().chain(existing) {
+                let Some(now) = &change.now else {
+                    continue;
+                };
+                if let Some(base) = &change.base {
+                    if base.day() == now.day() {
+                        continue;
+                    }
+                    if let Some(count) = counts.get_mut(&base.day()) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+                let day = now.day();
+                let count = counts.entry(day).or_default();
+                ensure!(
+                    *count < 20,
+                    "{day} would exceed 20 events · free a slot before adding or moving workouts"
+                );
+                *count += 1;
             }
         }
         Ok(out)
@@ -269,6 +297,10 @@ impl Api {
                     self.json("POST", "athlete/0/events/bulk?upsert=true", Some(&body))?;
                 for mut event in events {
                     let now = zones.plan_event(&mut event)?;
+                    ensure!(
+                        matches!(now.key,PlanKey::Sent(id) if id>0) && !now.paired,
+                        "Unexpected creation confirmation · refresh before retrying"
+                    );
                     let key = now.uid.map(PlanKey::New);
                     let (key, change, _) = new
                         .iter()
@@ -604,7 +636,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             log.lock().unwrap()[0].0,
-            "GET events?oldest=2026-12-04&newest=2026-12-07&category=WORKOUT"
+            "GET events?oldest=2026-12-04&newest=2026-12-07"
         );
         let (api, _) = stub(|request, _| match request {
             r if r.starts_with("GET events?") => (200, json!([])),
@@ -613,10 +645,52 @@ pub(crate) mod tests {
         let found = api.conflicts(&changes, &Zones::default()).unwrap();
         assert_eq!(
             found.len(),
-            1,
-            "both gone, but one was to be deleted anyway"
+            2,
+            "a vanished delete must not be sent or recorded in the journal"
         );
         assert!(found[&PlanKey::Sent(2)].is_none());
+    }
+    #[test]
+    fn stale_fields_and_vanished_deletes_block_the_entire_batch() {
+        for changed in [Some(raw(1, 4, "Renamed", "a")), None] {
+            let (mut changes, _) = changes();
+            changes.remove(&PlanKey::Sent(2));
+            let (api, log) = stub(move |request, _| {
+                if request.starts_with("GET events?") {
+                    (200, json!(changed.iter().collect::<Vec<_>>()))
+                } else {
+                    (404, json!({}))
+                }
+            });
+            let out = api.send_checked(&changes, &Zones::default(), |_| {});
+            assert!(out.error.is_some() && out.sent.is_empty());
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(r, _)| r.starts_with("GET "))
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_counts_destination_events_before_writing() {
+        let (mut changes, _) = changes();
+        changes.retain(|k, _| *k == PlanKey::Sent(2));
+        let (api, log) = stub(|_, _| {
+            let mut list = vec![raw(2, 5, "Sub-T", "a")];
+            for i in 0..20 {
+                let mut e = raw(i + 10, 6, "Other", "a");
+                e["category"] = json!("NOTE");
+                list.push(e);
+            }
+            (200, json!(list))
+        });
+        let result = api.send_checked(&changes, &Zones::default(), |_| {});
+        assert!(result.error.unwrap().contains("2026-12-06 would exceed 20"));
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.ends_with("newest=2026-12-06"));
     }
     #[test]
     fn lost_create_response_requires_refresh_before_upsert() {

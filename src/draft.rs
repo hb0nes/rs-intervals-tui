@@ -168,9 +168,9 @@ impl Draft {
         Some(at)
     }
 
-    /// After a refresh: a workout deleted here that is gone there too needs nothing more, and
-    /// one whose creation went through while the answer got lost continues under its server id.
-    pub fn settle(&mut self, events: &[PlanEvent], loaded: impl Fn(NaiveDate) -> bool) {
+    /// Reconcile confirmed creations by UUID. Absence from the loaded
+    /// weeks cannot prove a deletion. Review looks it up by server ID.
+    pub fn settle(&mut self, events: &[PlanEvent]) {
         self.revision += 1;
         for changes in std::iter::once(&mut self.changes).chain(
             self.undo
@@ -178,7 +178,7 @@ impl Draft {
                 .chain(&mut self.redo)
                 .map(|s| &mut s.changes),
         ) {
-            Self::reconcile(changes, events, &loaded);
+            Self::reconcile(changes, events);
         }
         self.trim_history();
     }
@@ -205,12 +205,7 @@ impl Draft {
             }
         }
     }
-    fn reconcile(changes: &mut Changes, events: &[PlanEvent], loaded: &impl Fn(NaiveDate) -> bool) {
-        changes.retain(|key, c| {
-            c.now.is_some()
-                || c.base.as_ref().is_some_and(|e| !loaded(e.day()))
-                || events.iter().any(|e| e.key == *key)
-        });
+    fn reconcile(changes: &mut Changes, events: &[PlanEvent]) {
         for event in events {
             let made = event.uid.and_then(|id| changes.remove(&PlanKey::New(id)));
             if let Some(now) = made.and_then(|c| c.now).filter(|now| !now.same(event)) {
@@ -360,13 +355,13 @@ pub(crate) mod tests {
             uid: Some(id),
             ..event(9, 6, "Easy 50m")
         };
-        gone.settle(&[made], |_| true);
+        gone.settle(&[made]);
         assert!(gone.changes.is_empty(), "it was created after all");
         assert!(!gone.recoverable());
     }
 
     #[test]
-    fn refresh_reconciles_redo_and_preserves_out_of_window_deletes() {
+    fn refresh_reconciles_redo_and_keeps_unverified_deletions() {
         let mut draft = Draft::default();
         let uid = Uuid::new_v4();
         let key = PlanKey::New(uid);
@@ -378,12 +373,12 @@ pub(crate) mod tests {
             uid: Some(uid),
             ..event(9, 6, "Easy")
         };
-        draft.settle(std::slice::from_ref(&made), |_| true);
+        draft.settle(std::slice::from_ref(&made));
         draft.redo();
         assert!(draft.changes.is_empty());
         let key = made.key;
         draft.apply(AT, &[made], [(key, None)]);
-        draft.settle(&[], |_| false);
+        draft.settle(&[]);
         assert!(draft.changes.contains_key(&key));
     }
     #[test]
