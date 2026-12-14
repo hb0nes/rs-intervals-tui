@@ -213,27 +213,97 @@ impl Script {
 
     /// The first line that can't be read, leaving out those that were already in `before`.
     pub fn problem(&self, before: &str) -> Option<(usize, String)> {
-        self.lines.iter().enumerate().find_map(|(i, line)| {
-            if before.split('\n').any(|b| b == line) {
-                return None;
-            }
-            if !is_step(line) {
+        let mut original = std::collections::HashMap::new();
+        for line in before.lines() {
+            *original.entry(line).or_insert(0usize) += 1;
+        }
+        let mut repeat = None;
+        let mut steps = false;
+        for (i, line) in self.lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                if let Some(at) = repeat
+                    && !steps
+                {
+                    return Some((at, "Repeat needs a step before the blank line".into()));
+                }
+                repeat = None;
+                steps = false;
+            } else if is_step(line) {
+                steps = true;
+            } else {
                 for (_, word) in words(line) {
-                    if let Some(n) = word.strip_suffix('x')
+                    if let Some(n) = word.strip_suffix(['x', 'X', '×'])
                         && n.starts_with(|c: char| c.is_ascii_digit())
-                        && !n.parse::<u32>().is_ok_and(|n| (1..=MAX_REPS).contains(&n))
                     {
-                        return Some((i, "Repeat count must be 1 to 99".into()));
+                        if !word.ends_with('x')
+                            || !n.parse::<u32>().is_ok_and(|n| (1..=MAX_REPS).contains(&n))
+                        {
+                            return Some((i, "Use a repeat count from 1x to 99x".into()));
+                        }
+                        if steps || repeat.replace(i).is_some() {
+                            return Some((
+                                i,
+                                "Start a repeat in its own block after a blank line".into(),
+                            ));
+                        }
                     }
                 }
+            }
+        }
+        if let Some(at) = repeat
+            && !steps
+        {
+            return Some((at, "Repeat needs a step".into()));
+        }
+        self.lines.iter().enumerate().find_map(|(i, line)| {
+            if let Some(n) = original.get_mut(line.as_str())
+                && *n > 0
+            {
+                *n -= 1;
+                return None;
+            }
+
+            if !is_step(line) {
                 return None;
             }
             let parsed = match piece(i, line) {
                 Ok(p) => p,
                 Err(e) => return Some((i, e)),
             };
+            let prefix = &line[line.find(['-', '*']).unwrap() + 1..parsed.size_at.start];
+            if let Some((_, w)) = words(prefix).find(|(_, w)| {
+                target(w).is_some() || prefix.trim() == *w && w.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return Some((i, format!("Unexpected {w} before the duration")));
+            }
             let mut previous = "";
-            for (_, word) in words(&line[parsed.size_at.end..]) {
+            let mut fields = std::collections::HashSet::new();
+            let mut tail = words(&line[parsed.size_at.end..]).peekable();
+            while let Some((_, word)) = tail.next() {
+                if size(word).is_some() || word == "0m" || word == "0s" {
+                    return Some((i, format!("Extra duration {word}")));
+                }
+                if let Some(t) = target(word) {
+                    let unit = tail
+                        .peek()
+                        .map_or(String::new(), |(_, s)| s.to_ascii_lowercase());
+                    if t.units.starts_with("secs")
+                        && (matches!(unit.as_str(), "hr" | "lthr")
+                            || (!word.contains('/') && unit != "pace"))
+                    {
+                        return Some((i, "Use a pace like 5:30/km".into()));
+                    }
+                    let field = if unit == "pace" || t.units.starts_with("secs") {
+                        "pace"
+                    } else if matches!(unit.as_str(), "hr" | "lthr") {
+                        "HR"
+                    } else {
+                        "power"
+                    };
+                    if !fields.insert(field) {
+                        return Some((i, format!("Duplicate {field} target")));
+                    }
+                }
                 if ((word.contains('%')
                     || word.contains(':')
                     || word.starts_with(['z', 'Z'])
@@ -283,7 +353,7 @@ fn piece(line: usize, text: &str) -> Result<Piece, String> {
     let dash = text.len() - text.trim_start().len() + 1;
     let rest = text.get(dash..).unwrap_or_default();
     let list: Vec<(usize, &str)> = words(rest).map(|(at, w)| (at + dash, w)).collect();
-    let is_target = |w: &str| target(w).is_some();
+    let is_target = |w: &str| target(w).is_some() && (!w.contains(':') || w.contains('/'));
     let Some((n, size)) = (list.iter().enumerate()).find_map(|(n, (_, w))| Some((n, size(w)?)))
     else {
         let number = |w: &&(usize, &str)| w.1.starts_with(|c: char| c.is_ascii_digit());
@@ -388,6 +458,9 @@ pub fn size(word: &str) -> Option<Size> {
         digits.clear();
     }
     // Digits left over are seconds, but a number alone is no duration.
+    if !digits.is_empty() && last == 1 {
+        return None;
+    }
     if !digits.is_empty() && last < 4 {
         total = total.checked_add(digits.parse().ok()?)?;
     }
@@ -440,10 +513,24 @@ pub fn target(word: &str) -> Option<Target> {
                 .filter(|n| n.is_finite() && *n > 0.0 && *n <= 200.0)
         });
     }
+    let word = if word.contains(':') && !word.contains('/') {
+        format!("{word}/km")
+    } else {
+        word
+    };
     for (suffix, units) in [("/km", "secs/km"), ("/mi", "secs/mi")] {
         if let Some(body) = word.strip_suffix(suffix) {
+            if body.ends_with(suffix) {
+                return None;
+            }
             return build(units, body, &|s| {
-                let (m, s) = s.split_once(':')?;
+                let (m, s) = s.strip_suffix(suffix).unwrap_or(s).split_once(':')?;
+                if !m.bytes().all(|b| b.is_ascii_digit())
+                    || s.len() != 2
+                    || !s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
                 Some(number(m)? * 60.0 + number(s).filter(|n| *n < 60.)?)
                     .filter(|&secs| secs.is_finite() && secs > 0.0)
             });
@@ -686,8 +773,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pace_variants_and_repeated_invalid_lines() {
+        for text in [
+            "- 5m 5:30 Pace",
+            "- 2km 5:30/km-5:45/km Pace",
+            "- 10m 80% Pace 70% HR",
+        ] {
+            let s = Script::parse(text);
+            assert_eq!(s.problem(""), None);
+            assert!(s.blocks[0].steps[0].pace().is_some());
+        }
+        assert_eq!(
+            Script::parse("- stretch\n- stretch")
+                .problem("- stretch")
+                .unwrap()
+                .0,
+            1
+        );
+        assert!(Script::parse("2x").problem("2x\n- 3m").is_some());
+    }
+    #[test]
     fn invalid_targets_and_repeats_are_reported() {
         for text in [
+            "2x\n3x\n- 1m",
+            "2x 4x\n- 5m",
+            "2x\n\n- 1m",
+            "- 5m\n4x\n- 10m",
+            "- 5m 2m",
+            "- 5 10m",
+            "- 5m 80% Pace 95% Pace",
+            "- 5m 80% HR 85% LTHR",
+            "- 10s5",
+            "- 10m 5.2:30/km",
+            "- 10m 5:3/km",
+            "- 10m 5:30/km/km",
+            "- 10m 5:20/mi-6:20/km",
             "- 10m 5:99/km",
             "- 10m 70%% Pace",
             "- 10m zz2 Pace",
