@@ -116,6 +116,20 @@ pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams) {
     if i == 0 || j == 0 || i.saturating_mul(j) > 1_000_000 {
         return;
     }
+    // A longer warmup shifts a complete set together. Only infer the
+    // offset if every start and duration corroborates it.
+    let shift = found[0].1 - work[0].start;
+    let offset = if i == j
+        && i >= 2
+        && work.iter().zip(&found).all(|(w, &(_, start, end))| {
+            let duration = w.end - w.start;
+            (start - w.start - shift).abs() <= 0.4 * duration
+                && (0.75..=1.25).contains(&((end - start) / duration))
+        }) {
+        shift
+    } else {
+        0.
+    };
     let width = j + 1;
     let mut actions = vec![0u8; (i + 1) * width];
     let mut scores = vec![0.; width];
@@ -127,7 +141,7 @@ pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams) {
             let left = scores[c];
             let mut best = if above >= left { (above, 0) } else { (left, 1) };
             let ratio = (end - start) / duration;
-            let drift = (start - w.start).abs() / duration;
+            let drift = (start - w.start - offset).abs() / duration;
             if (0.75..=1.25).contains(&ratio) && drift <= 0.75 {
                 let score = diagonal + 2. - drift - (ratio - 1.).abs();
                 if score > best.0 {
@@ -300,6 +314,24 @@ mod tests {
         assert!(matched(&w));
         assert_eq!(w[0].start, 720.);
         assert_eq!(w[0].lap, Some(2));
+    }
+    #[test]
+    fn extra_warmup_does_not_shift_a_complete_set_by_one_rep() {
+        let report = crate::detail::tests::report();
+        let s = crate::detail::tests::streams();
+        let day = &report.calendar[3];
+        let mut laps = day.runs[0].laps.clone();
+        for lap in &mut laps {
+            lap.start += 390;
+            lap.end += 390;
+        }
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps, &s);
+        assert_eq!(
+            w.iter().map(|w| w.lap).collect::<Vec<_>>(),
+            [Some(2), Some(4), Some(6), Some(8)]
+        );
+        assert_eq!(w[0].start, 1050.);
     }
     #[test]
     fn missing_middle_and_extra_laps_do_not_shift_later_targets() {
