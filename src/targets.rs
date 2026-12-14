@@ -19,7 +19,8 @@ pub struct Window {
     fast: f64,
     slow: f64,
     work: bool,
-    lap: Option<usize>,
+    pub lap: Option<usize>,
+    confidence: &'static str,
 }
 
 fn expand<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
@@ -78,6 +79,7 @@ pub fn windows(steps: &[Step], zones: &Zones, s: &Streams) -> Vec<Window> {
                 slow: a.max(b),
                 work,
                 lap: None,
+                confidence: "plan",
             });
         }
         if !end.is_finite() {
@@ -87,19 +89,125 @@ pub fn windows(steps: &[Step], zones: &Zones, s: &Streams) -> Vec<Window> {
     }
     result
 }
-// Match in order, leaving gaps on either side. A skipped rep must not
-// transfer its target to the next lap.
-pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams) {
-    let work: Vec<_> = windows.iter().filter(|w| w.work).collect();
-    let mut end = 0;
-    let found: Vec<_> = laps
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| {
+// A pin selects a one-based lap, or zero to leave this rep empty.
+// Solve each section between pins independently so no lap is reused.
+pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams, pins: &crate::local::Pins) {
+    let mut work: Vec<_> = windows.iter_mut().filter(|w| w.work).collect();
+    if work.is_empty() || s.len() == 0 {
+        return;
+    }
+    let mut first = 0;
+    let mut start = 0;
+    let mut earliest = 0;
+    let mut shift = 0.;
+    for (&rep, &lap) in pins {
+        if rep >= work.len() {
+            continue;
+        }
+        if lap == 0 {
+            work[rep].confidence = "skip";
+            continue;
+        }
+        let Some(l) = laps.get(lap - 1) else { continue };
+        if l.start < earliest || l.start >= l.end || l.end >= s.len() {
+            continue;
+        }
+        auto(
+            &mut work[first..rep],
+            laps,
+            s,
+            start..lap - 1,
+            earliest..l.start,
+            shift,
+        );
+        let w = &mut work[rep];
+        shift = s.time[l.end] - s.time[0] - w.end;
+        w.start = s.time[l.start] - s.time[0];
+        w.end = s.time[l.end] - s.time[0];
+        w.lap = Some(lap);
+        w.confidence = "manual";
+        first = rep + 1;
+        start = lap;
+        earliest = l.end;
+    }
+    auto(
+        &mut work[first..],
+        laps,
+        s,
+        start..laps.len(),
+        earliest..s.len(),
+        shift,
+    );
+    // A recorded recovery can explain a large delay. Only suggest
+    // the immediately following work lap when its duration agrees.
+    for i in 1..work.len() {
+        let Some(prev) = work[i - 1].lap else {
+            continue;
+        };
+        if work[i].lap.is_some() || work[i].confidence == "skip" {
+            continue;
+        }
+        let (Some(rest), Some(l)) = (laps.get(prev), laps.get(prev + 1)) else {
+            continue;
+        };
+        if rest.work
+            || !l.work
+            || l.zone.unwrap_or(0) < 2
+            || l.start >= l.end
+            || l.end >= s.len()
+            || rest.start >= rest.end
+            || rest.start.abs_diff(laps[prev - 1].end) > 1
+            || rest.end.abs_diff(l.start) > 1
+            || rest.end >= s.len()
+            || work[i + 1..]
+                .iter()
+                .find_map(|w| w.lap)
+                .is_some_and(|p| p <= prev + 2 || laps[p - 1].start < l.end)
+        {
+            continue;
+        }
+        let w = &mut work[i];
+        let duration = w.end - w.start;
+        if (0.95..=1.05).contains(&((s.time[l.end] - s.time[l.start]) / duration))
+            && s.time[rest.end] - s.time[rest.start] <= duration * 2.
+        {
+            w.lap = Some(prev + 2);
+            w.start = s.time[l.start] - s.time[0];
+            w.end = s.time[l.end] - s.time[0];
+            w.confidence = "check";
+        }
+    }
+    if !pins.is_empty() || matched(windows) {
+        windows.retain(|w| w.work);
+        for w in windows.iter_mut().filter(|w| w.lap.is_none()) {
+            w.end = w.start;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Score {
+    value: f64,
+    last: Option<(usize, f64)>,
+}
+
+fn auto(
+    work: &mut [&mut Window],
+    laps: &[Lap],
+    s: &Streams,
+    indices: std::ops::Range<usize>,
+    bounds: std::ops::Range<usize>,
+    shift: f64,
+) {
+    let mut end = bounds.start;
+    let found: Vec<_> = indices
+        .filter_map(|i| {
+            let l = &laps[i];
             if !l.work
                 || l.zone.unwrap_or(0) < 3
                 || l.start < end
                 || l.start >= l.end
+                || l.end > bounds.end
                 || l.end >= s.len()
             {
                 return None;
@@ -116,36 +224,63 @@ pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams) {
     if i == 0 || j == 0 || i.saturating_mul(j) > 1_000_000 {
         return;
     }
-    // A longer warmup shifts a complete set together. Only infer the
-    // offset if every start and duration corroborates it.
-    let shift = found[0].1 - work[0].start;
-    let offset = if i == j
+    // A complete set can start late. Check each gap independently
+    // so extra recovery time does not accumulate across the workout.
+    let consistent = i == j
         && i >= 2
-        && work.iter().zip(&found).all(|(w, &(_, start, end))| {
-            let duration = w.end - w.start;
-            (start - w.start - shift).abs() <= 0.4 * duration
-                && (0.75..=1.25).contains(&((end - start) / duration))
-        }) {
-        shift
+        && work
+            .iter()
+            .zip(&found)
+            .enumerate()
+            .all(|(r, (w, &(_, start, end)))| {
+                let duration = w.end - w.start;
+                let gap_error = if r == 0 {
+                    0.
+                } else {
+                    (start - found[r - 1].2) - (w.start - work[r - 1].end)
+                };
+                (0.75..=1.25).contains(&((end - start) / duration))
+                    && gap_error.abs() <= 0.75 * duration
+            });
+    let offset = if consistent {
+        found[0].1 - work[0].start
     } else {
-        0.
+        shift
     };
     let width = j + 1;
     let mut actions = vec![0u8; (i + 1) * width];
-    let mut scores = vec![0.; width];
+    let mut scores = vec![Score::default(); width];
     for (r, w) in work.iter().enumerate() {
         let duration = w.end - w.start;
-        let mut diagonal = 0.;
+        let mut diagonal = Score::default();
         for (c, &(_, start, end)) in found.iter().enumerate() {
             let above = scores[c + 1];
             let left = scores[c];
-            let mut best = if above >= left { (above, 0) } else { (left, 1) };
+            let mut best = if above.value >= left.value {
+                (above, 0)
+            } else {
+                (left, 1)
+            };
             let ratio = (end - start) / duration;
-            let drift = (start - w.start - offset).abs() / duration;
-            if (0.75..=1.25).contains(&ratio) && drift <= 0.75 {
-                let score = diagonal + 2. - drift - (ratio - 1.).abs();
-                if score > best.0 {
-                    best = (score, 2);
+            let absolute = (start - w.start - offset).abs() / duration;
+            // Compare elapsed recovery with the previous matched rep.
+            // Keep the full planned gap when a rep is missing.
+            let relative = diagonal.last.map_or(absolute, |(prev, finish)| {
+                ((start - finish) - (w.start - work[prev].end)).abs() / duration
+            });
+            let drift = absolute.min(relative);
+            if w.confidence != "skip" && (0.75..=1.25).contains(&ratio) && drift <= 0.75 {
+                let error = (ratio - 1.).abs();
+                let value = diagonal.value + 2. - drift - error;
+                if value > best.0.value {
+                    let strong = error <= 0.1 && drift <= 0.25 && (consistent || absolute <= 0.25);
+                    best = (
+                        Score {
+                            value,
+                            last: Some((r, end)),
+                        },
+                        if strong { 2 } else { 3 },
+                    );
                 }
             }
             diagonal = above;
@@ -153,31 +288,27 @@ pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams) {
             actions[(r + 1) * width + c + 1] = best.1;
         }
     }
-    if scores[j] == 0. {
-        return;
-    }
-    windows.retain(|w| w.work);
     while i > 0 && j > 0 {
         match actions[i * width + j] {
             0 => i -= 1,
             1 => j -= 1,
-            _ => {
+            action => {
                 i -= 1;
                 j -= 1;
                 let (lap, start, end) = found[j];
-                let w = &mut windows[i];
+                let w = &mut work[i];
                 w.start = start;
                 w.end = end;
                 w.lap = Some(lap);
+                w.confidence = if action == 2 { "high" } else { "check" };
             }
         }
     }
-    for w in windows.iter_mut().filter(|w| w.lap.is_none()) {
-        w.end = w.start;
-    }
 }
 pub fn matched(windows: &[Window]) -> bool {
-    windows.iter().any(|w| w.lap.is_some())
+    windows
+        .iter()
+        .any(|w| w.lap.is_some() || w.confidence == "skip")
 }
 
 pub fn include_targets(
@@ -231,17 +362,28 @@ pub fn height(windows: &[Window]) -> u16 {
     let n = windows.iter().filter(|w| w.work).count();
     if n == 0 { 0 } else { n as u16 + 3 }
 }
-pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
+pub fn assignments(windows: &[Window]) -> Vec<Option<usize>> {
+    windows.iter().filter(|w| w.work).map(|w| w.lap).collect()
+}
+pub fn compare(
+    buf: &mut Buffer,
+    area: Rect,
+    windows: &[Window],
+    s: &Streams,
+    selected: Option<usize>,
+) {
     let aligned = matched(windows);
-    let block = panel(if aligned {
-        "Reps · matched work laps"
+    let block = panel(if selected.is_some() {
+        "Reps · correct lap matches"
+    } else if aligned {
+        "Reps · matched work laps · m correct"
     } else {
-        "Reps · scheduled windows from run start"
+        "Reps · scheduled windows from run start · m correct"
     });
     let inner = block.inner(area);
     block.render(area, buf);
     let mut lines = vec![Line::styled(
-        " #    Start     Target/km     Actual   HR avg/max    Δ/km    Lap",
+        " #    Start     Target/km     Actual   HR avg/max    Δ/km    Lap  Match",
         Style::new().fg(MUTED).bold(),
     )];
     for (n, w) in windows.iter().filter(|w| w.work).enumerate() {
@@ -250,7 +392,14 @@ pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
         if aligned && w.lap.is_none() {
             lines.push(Line::from(vec![
                 Span::styled(format!(" {:<3}  {:<9} {:<13} ", n + 1, "?", range), PLAN),
-                Span::styled("no matching lap", MUTED),
+                Span::styled(
+                    if w.confidence == "skip" {
+                        "skipped manually"
+                    } else {
+                        "no matching lap"
+                    },
+                    MUTED,
+                ),
             ]));
             continue;
         }
@@ -283,12 +432,27 @@ pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
             Span::raw(format!("{actual:<8} {hr:<12}  ")),
             Span::styled(
                 format!(
-                    "{delta:<8}{}",
+                    "{delta:<8}{:<5}",
                     w.lap.map_or(String::new(), |n| n.to_string())
                 ),
                 color,
             ),
+            Span::styled(
+                w.confidence,
+                match w.confidence {
+                    "high" => EASY,
+                    "check" => ORANGE,
+                    "manual" => crate::ui::ACCENT,
+                    _ => MUTED,
+                },
+            ),
         ]));
+    }
+    if let Some(n) = selected
+        && let Some(line) = lines.get_mut(n + 1)
+    {
+        line.style = Style::new().bg(TINT).bold();
+        line.spans[0].content.to_mut().replace_range(..1, "▶");
     }
     Paragraph::new(lines).render(inner, buf);
 }
@@ -297,6 +461,44 @@ pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
 mod tests {
     use super::*;
     #[test]
+    fn slower_rep_after_a_recorded_long_recovery_needs_review() {
+        let report = crate::detail::tests::report();
+        let s = crate::detail::tests::streams();
+        let day = &report.calendar[3];
+        let mut laps = day.runs[0].laps[..4].to_vec();
+        laps[2].end = 1400;
+        laps[3].start = 1400;
+        laps[3].end = 1701;
+        laps[3].zone = Some(2);
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps, &s, &Default::default());
+        assert_eq!(assignments(&w), [Some(2), Some(4), None, None]);
+        assert_eq!(w[1].confidence, "check");
+    }
+    #[test]
+    fn recovery_drift_and_missing_reps_preserve_order() {
+        let report = crate::detail::tests::report();
+        let s = crate::detail::tests::streams();
+        let day = &report.calendar[3];
+        let mut laps = day.runs[0].laps.clone();
+        for (i, l) in laps.iter_mut().skip(1).step_by(2).take(4).enumerate() {
+            l.start += i * 100;
+            l.end += i * 100;
+        }
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps, &s, &Default::default());
+        assert_eq!(assignments(&w), [Some(2), Some(4), Some(6), Some(8)]);
+        assert_eq!(w[0].confidence, "high");
+        assert_eq!(w[3].confidence, "check");
+        laps[3].work = false;
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps, &s, &Default::default());
+        assert_eq!(assignments(&w), [Some(2), None, Some(6), Some(8)]);
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps, &s, &[(1, 4), (2, 0)].into());
+        assert_eq!(assignments(&w), [Some(2), Some(4), None, Some(8)]);
+    }
+    #[test]
     fn shifted_reps_keep_their_lap_numbers() {
         let report = crate::detail::tests::report();
         let s = crate::detail::tests::streams();
@@ -304,13 +506,13 @@ mod tests {
         let mut w = windows(&day.plans[0].steps, &report.zones, &s);
         let mut laps = day.runs[0].laps.clone();
         laps[1].start += 60;
-        align(&mut w, &laps[..6], &s);
+        align(&mut w, &laps[..6], &s, &Default::default());
         assert_eq!(
             w.iter().map(|w| w.lap).collect::<Vec<_>>(),
             [Some(2), Some(4), Some(6), None]
         );
         let mut w = windows(&day.plans[0].steps, &report.zones, &s);
-        align(&mut w, &laps, &s);
+        align(&mut w, &laps, &s, &Default::default());
         assert!(matched(&w));
         assert_eq!(w[0].start, 720.);
         assert_eq!(w[0].lap, Some(2));
@@ -326,7 +528,7 @@ mod tests {
             lap.end += 390;
         }
         let mut w = windows(&day.plans[0].steps, &report.zones, &s);
-        align(&mut w, &laps, &s);
+        align(&mut w, &laps, &s, &Default::default());
         assert_eq!(
             w.iter().map(|w| w.lap).collect::<Vec<_>>(),
             [Some(2), Some(4), Some(6), Some(8)]
@@ -343,17 +545,17 @@ mod tests {
         laps[0].end = 300;
         laps[3].work = false;
         let mut w = windows(&day.plans[0].steps, &report.zones, &s);
-        align(&mut w, &laps, &s);
+        align(&mut w, &laps, &s, &Default::default());
         assert_eq!(
             w.iter().map(|w| w.lap).collect::<Vec<_>>(),
             [Some(2), None, Some(6), Some(8)]
         );
         let area = Rect::new(0, 0, 80, 7);
         let mut buf = Buffer::empty(area);
-        compare(&mut buf, area, &w, &s);
+        compare(&mut buf, area, &w, &s, None);
         assert!(crate::ui::text(&buf, false).contains("no matching lap"));
         let mut w = windows(&day.plans[0].steps, &report.zones, &s);
-        align(&mut w, &laps[..1], &s);
+        align(&mut w, &laps[..1], &s, &Default::default());
         assert!(!matched(&w));
     }
     #[test]
@@ -373,7 +575,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 80, 7);
         let mut buf = Buffer::empty(area);
-        compare(&mut buf, area, &w, &s);
+        compare(&mut buf, area, &w, &s, None);
         let text = crate::ui::text(&buf, false);
         assert!(
             text.contains("5:33") && text.contains("158 / 158") && text.contains("-11s"),

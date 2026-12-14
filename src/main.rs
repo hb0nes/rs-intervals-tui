@@ -11,6 +11,7 @@ mod interactive;
 mod journal;
 mod keys;
 mod library;
+mod local;
 mod operations;
 mod palette;
 mod planner;

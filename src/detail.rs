@@ -19,8 +19,10 @@ pub enum Load {
     Failed(String),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Cursor {
+    pub pins: crate::local::Pins,
+    pub correcting: Option<usize>,
     pub zoom: Option<(usize, usize)>,
     pub hide_targets: bool,
     pub at: usize,
@@ -39,8 +41,9 @@ impl Cursor {
 }
 
 /// What the key handler needs from the last frame.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Frame {
+    pub assignments: Vec<Option<usize>>,
     pub comparison: Option<u16>,
     pub laps: Option<u16>,
     pub graph: u16,
@@ -89,7 +92,7 @@ pub fn render(
     let windows = match (run, plan, streams) {
         (Some(r), Some(p), Some(s)) if r.plan.is_some() && p.done => {
             let mut windows = crate::targets::windows(&p.steps, &report.zones, s);
-            crate::targets::align(&mut windows, &r.laps, s);
+            crate::targets::align(&mut windows, &r.laps, s, &cursor.pins);
             windows
         }
         _ => vec![],
@@ -177,11 +180,13 @@ pub fn render(
             && let Some(s) = streams
         {
             frame.comparison = Some(y);
+            frame.assignments = crate::targets::assignments(&windows);
             crate::targets::compare(
                 &mut buf,
                 Rect::new(0, y, width, compare_height),
                 &windows,
                 s,
+                cursor.correcting,
             );
             y += compare_height;
         }
@@ -585,6 +590,7 @@ fn charts(
     Paragraph::new(Line::from(hint).right_aligned()).render(row, buf);
     Frame {
         graph,
+        assignments: vec![],
         comparison: None,
         laps: None,
         samples: streams.len(),

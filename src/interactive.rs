@@ -50,6 +50,7 @@ pub enum Refresh {
 }
 
 pub struct View {
+    pub local: crate::local::Local,
     pub focus: usize,
     help: Option<crate::palette::Help>,
     pub day: usize,
@@ -106,6 +107,7 @@ struct Detail {
 impl View {
     fn new(report: Report, settings: Settings) -> Self {
         Self {
+            local: Default::default(),
             focus: 0,
             help: None,
             day: report.today_index.unwrap_or(0),
@@ -155,6 +157,16 @@ impl View {
         self.notice = None;
         if !matches!(self.mode, Mode::Normal) {
             return self.press_mode(key);
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.cursor.correcting.is_some())
+        {
+            if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.press_match(letter(key.code));
+            }
+            return true;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -222,7 +234,12 @@ impl View {
                 self.detail = Some(Detail {
                     day: self.day,
                     pair: self.pair,
-                    cursor: Cursor::default(),
+                    cursor: Cursor {
+                        pins: self
+                            .local
+                            .pins(detail::pair_of(&self.report, self.day, self.pair)),
+                        ..Default::default()
+                    },
                     top: 0,
                     reps: false,
                     frame: detail::Frame::default(),
@@ -244,6 +261,79 @@ impl View {
             _ => {}
         }
         true
+    }
+
+    fn press_match(&mut self, code: KeyCode) {
+        let d = self.detail.as_mut().unwrap();
+        let (Some(run), Some(plan)) = detail::pair_of(&self.report, d.day, d.pair) else {
+            return;
+        };
+        let c = &mut d.cursor;
+        let rep = c.correcting.unwrap();
+        let n = d.frame.assignments.len();
+        match code {
+            keys::CANCEL | keys::CLOSE => {
+                c.pins = self.local.pins((Some(run), Some(plan)));
+                c.correcting = None;
+            }
+            keys::KEEP => {
+                self.local.correct(run, plan, c.pins.clone());
+                c.correcting = None;
+                self.notice = Some("Lap matches saved locally".into());
+            }
+            keys::REP_NEXT | keys::REP_PREV if n > 0 => {
+                c.correcting = Some((rep + if code == keys::REP_NEXT { 1 } else { n - 1 }) % n);
+            }
+            keys::PIN => {
+                if let Some(lap) = d.frame.assignments[rep] {
+                    c.pins.insert(rep, lap);
+                }
+            }
+            keys::AUTO => {
+                c.pins.remove(&rep);
+            }
+            keys::SKIP => {
+                c.pins.insert(rep, 0);
+            }
+            keys::LAP_PREV | keys::LAP_NEXT => {
+                let mut options = vec![];
+                for (i, l) in run.laps.iter().enumerate() {
+                    if l.start < l.end
+                        && l.end < d.frame.samples
+                        && c.pins.iter().all(|(&r, &p)| {
+                            p == 0
+                                || r == rep
+                                || if r < rep {
+                                    run.laps[p - 1].end <= l.start && p <= i
+                                } else {
+                                    l.end <= run.laps[p - 1].start && p > i + 1
+                                }
+                        })
+                    {
+                        options.push(i + 1);
+                    }
+                }
+                let current = d.frame.assignments[rep];
+                if options.is_empty() {
+                    self.notice = Some("No free lap between fixed matches".into());
+                    return;
+                }
+                let next = if code == keys::LAP_NEXT {
+                    options
+                        .iter()
+                        .find(|&&i| Some(i) > current)
+                        .unwrap_or(&options[0])
+                } else {
+                    options
+                        .iter()
+                        .rev()
+                        .find(|&&i| Some(i) < current)
+                        .unwrap_or(options.last().unwrap())
+                };
+                c.pins.insert(rep, *next);
+            }
+            _ => {}
+        }
     }
 
     fn press_detail(&mut self, key: KeyEvent) {
@@ -275,6 +365,22 @@ impl View {
         }
         match key.code {
             KeyCode::Char('q') => close = true,
+            keys::MATCH if !detail.frame.assignments.is_empty() && !laps.is_empty() => {
+                cursor.correcting = Some(
+                    cursor
+                        .lap
+                        .and_then(|lap| {
+                            detail
+                                .frame
+                                .assignments
+                                .iter()
+                                .position(|&n| n == Some(lap + 1))
+                        })
+                        .unwrap_or(0),
+                );
+                detail.reps = true;
+            }
+            keys::MATCH => self.notice = Some("Requires planned reps and recorded laps".into()),
             keys::TARGETS => cursor.hide_targets = !cursor.hide_targets,
             keys::REPS => {
                 if let Some(y) = detail.frame.comparison.or(detail.frame.laps) {
@@ -302,6 +408,7 @@ impl View {
             KeyCode::Esc => {
                 *cursor = Cursor {
                     at: cursor.at,
+                    pins: std::mem::take(&mut cursor.pins),
                     hide_targets: cursor.hide_targets,
                     ..Cursor::default()
                 }
@@ -337,7 +444,9 @@ impl View {
                 }
                 *cursor = Cursor {
                     at: laps[n].start,
+                    pins: std::mem::take(&mut cursor.pins),
                     hide_targets: cursor.hide_targets,
+                    correcting: None,
                     zoom: None,
                     mark: None,
                     range: Some((laps[n].start, laps[n].end)),
@@ -349,7 +458,12 @@ impl View {
                 let forward =
                     key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
                 detail.pair = (detail.pair + if forward { 1 } else { count - 1 }) % count;
-                detail.cursor = Cursor::default();
+                detail.cursor = Cursor {
+                    pins: self
+                        .local
+                        .pins(detail::pair_of(&self.report, detail.day, detail.pair)),
+                    ..Default::default()
+                };
                 detail.reps = false;
                 detail.top = 0;
             }
@@ -527,7 +641,7 @@ impl View {
         {
             if let Some(i) = find(d.day, opened) {
                 d.pair = i;
-                let (run, _) = detail::pair_of(&self.report, d.day, i);
+                let (run, plan) = detail::pair_of(&self.report, d.day, i);
                 if let Some(lap) = d.cursor.lap
                     && run.and_then(|r| r.laps.get(lap)).map(|l| (l.start, l.end)) != d.cursor.range
                 {
@@ -536,6 +650,8 @@ impl View {
                         ..Cursor::default()
                     };
                 }
+                d.cursor.correcting = None;
+                d.cursor.pins = self.local.pins((run, plan));
             } else {
                 // Never transfer marks or zoom to a different activity.
                 self.detail = None;
@@ -578,6 +694,21 @@ impl View {
         let theme = self.settings.theme.name();
         let date = self.report.date(self.day).format("%a %d %b");
         let run_hints;
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.cursor.correcting.is_some())
+        {
+            return (
+                "MATCH",
+                ACCENT,
+                String::new(),
+                format!(
+                    " {} · ?",
+                    keys::hints(keys::Scope::Match).replace(" · ", "  ")
+                ),
+            );
+        }
         let (mode, role, hints) = if self.detail.is_some() {
             run_hints = keys::hints(keys::Scope::Run);
             ("RUN", ui::ACTUAL, run_hints.as_str())
@@ -651,18 +782,23 @@ impl View {
             );
             if open.reps {
                 open.top = info.comparison.or(info.laps).unwrap_or(0);
-                if let (Some(first), Some(n)) = (info.laps, open.cursor.lap) {
+                if let Some(rep) = open.cursor.correcting {
+                    open.top = open
+                        .top
+                        .max((open.top + 4 + rep as u16).saturating_sub(height));
+                } else if let (Some(first), Some(n)) = (info.laps, open.cursor.lap) {
                     let row = first + 2 + n as u16;
                     open.top = open.top.max((row + 2).saturating_sub(height));
                 }
             }
-            open.frame = info;
+
             if info.samples > 0 {
                 if open.cursor.zoom.is_some_and(|(_, b)| b >= info.samples) {
                     open.cursor.zoom = None;
                 }
                 open.cursor.at = open.cursor.at.min(info.samples - 1);
             }
+            open.frame = info;
             open.top = open.top.min(source.area.height.saturating_sub(height));
             (source, open.top)
         } else if let Some(zoom) = &mut self.zoom {
@@ -876,6 +1012,19 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                 None
             }
         };
+        let mut local_path = None;
+        if checkpoint.is_some()
+            && let Some(path) = journal::path()
+        {
+            let path = path.with_file_name(format!("local-{}.json", view.base.athlete));
+            match crate::local::Local::load(&path) {
+                Ok(local) => {
+                    view.local = local;
+                    local_path = Some(path);
+                }
+                Err(e) => view.notice = Some(format!("Local preferences unavailable · {e}")),
+            }
+        }
         let mut streams: HashMap<String, Load> = HashMap::new();
         let (sender, receiver) = mpsc::channel();
         let mut dirty = true;
@@ -936,6 +1085,16 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     && let Err(e) = file.store(&view.draft)
                 {
                     view.notice = Some(format!("Draft checkpoint failed · {e}"));
+                }
+                if view.local.dirty {
+                    let result = local_path
+                        .as_deref()
+                        .ok_or_else(|| io::Error::other("local storage unavailable"))
+                        .and_then(|path| view.local.save(path));
+                    if let Err(e) = result {
+                        view.local.dirty = false;
+                        view.notice = Some(format!("Changes only in this session · {e}"));
+                    }
                 }
                 terminal.draw(|frame| view.draw(frame, &streams, color))?;
                 dirty = false;
@@ -1957,6 +2116,53 @@ mod tests {
         assert!(v.detail.is_none());
     }
     #[test]
+    fn manual_laps_preview_cancel_save_and_reset() {
+        let report = crate::detail::tests::report();
+        let mut v = View::new(report.clone(), Settings::default());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let data = HashMap::from([(
+            "i217772515".into(),
+            Load::Ready(crate::detail::tests::streams()),
+        )]);
+        let mut draw = |v: &mut View| {
+            terminal.draw(|f| v.draw(f, &data, true)).unwrap();
+            screen(&terminal)
+        };
+        type_keys(&mut v, "\n\n");
+        draw(&mut v);
+        type_keys(&mut v, "mjl");
+        let text = draw(&mut v);
+        assert!(text.contains("▶2") && text.contains("manual"), "{text}");
+        assert_eq!(
+            v.detail.as_ref().unwrap().frame.assignments,
+            [Some(2), Some(5), Some(6), Some(8)]
+        );
+        type_keys(&mut v, "\x1b");
+        assert!(!draw(&mut v).contains("manual"));
+        type_keys(&mut v, "m jd\n");
+        assert!(draw(&mut v).contains("skipped manually"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        v.local.save(&path).unwrap();
+        let mut v = View::new(report.clone(), Settings::default());
+        v.local = crate::local::Local::load(&path).unwrap();
+        type_keys(&mut v, "\n\n");
+        draw(&mut v);
+        type_keys(&mut v, "i");
+        let text = draw(&mut v);
+        assert!(
+            text.contains("manual") && text.contains("skipped manually"),
+            "{text}"
+        );
+        type_keys(&mut v, "maj a\n");
+        assert!(v.detail.as_ref().unwrap().cursor.pins.is_empty());
+        v.local = crate::local::Local::load(&path).unwrap();
+        let mut fresh = report;
+        fresh.calendar[3].runs[0].laps[1].start += 1;
+        v.replace(fresh);
+        assert!(v.detail.as_ref().unwrap().cursor.pins.is_empty());
+    }
+    #[test]
     fn zoom_uses_original_time_and_stops_at_selection_edges() {
         let report = crate::detail::tests::report();
         let mut v = View::new(report, Settings::default());
@@ -2018,7 +2224,7 @@ mod tests {
         terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         assert!(screen(&terminal).contains("Range · measuring"));
         view.press(char_key(' '));
-        let cursor = view.detail.as_ref().unwrap().cursor;
+        let cursor = &view.detail.as_ref().unwrap().cursor;
         assert_eq!(
             (cursor.mark, cursor.range),
             (None, Some((column, 11 * column)))
@@ -2032,7 +2238,7 @@ mod tests {
 
         view.press(char_key('j'));
         view.press(char_key('j'));
-        let cursor = view.detail.as_ref().unwrap().cursor;
+        let cursor = &view.detail.as_ref().unwrap().cursor;
         assert_eq!(
             (cursor.lap, cursor.range, cursor.at),
             (Some(1), Some((660, 960)), 660)

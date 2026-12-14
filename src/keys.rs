@@ -12,6 +12,7 @@ pub enum Scope {
     Step,
     Set,
     Run,
+    Match,
     Review,
     Picker,
     Quit,
@@ -73,6 +74,14 @@ shortcuts! {
     Run [ZOOM = Char('z')] "zoom selection" "zoom";
     Run [REPS = Char('i')] "compare reps" "reps";
     Run [TARGETS = Char('t')] "toggle pace targets" "plan";
+    Run [MATCH = Char('m')] "correct lap matches" "";
+    Match [REP_NEXT = Char('j'), REP_PREV = Char('k')] "select rep" "rep";
+    Match [LAP_PREV = Char('h'), LAP_NEXT = Char('l')] "choose recorded lap" "lap";
+    Match [PIN = Char(' ')] "pin current lap" "pin";
+    Match [SKIP = Char('d')] "leave rep unmatched" "skip";
+    Match [AUTO = Char('a')] "restore automatic match" "auto";
+    Match [KEEP = Enter] "save locally" "save";
+    Match [CANCEL = Esc] "cancel" "cancel";
     Review [SEND = Enter] "send after checks" "send";
     Review [DETAILS = Char(' ')] "expand change" "details";
     Review [FOLD = Char('z')] "fold week" "week";
