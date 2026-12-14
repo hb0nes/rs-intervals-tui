@@ -32,6 +32,18 @@ const NO_PACE: &str = "No pace to adjust · i types one · E edits the text";
 
 /// A workout being edited. Every change goes into its text, so what the table doesn't show
 /// stays as it is.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Linked {
+    compact: String,
+    first: usize,
+    last: usize,
+    count: usize,
+    name: String,
+    origin_name: String,
+    origin_text: String,
+    automatic: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Group {
     rows: std::ops::Range<usize>,
@@ -65,6 +77,7 @@ pub struct Editor {
     pub from: At,
     /// Not a workout yet, so there is nothing to compare with.
     fresh: bool,
+    automatic: bool,
     script: Script,
     /// The name follows the steps from here.
     origin: (String, Script),
@@ -114,6 +127,7 @@ impl Editor {
             event,
             from,
             fresh,
+            automatic: false,
             script,
             at: 0,
             pace: false,
@@ -126,8 +140,56 @@ impl Editor {
         (!rows.is_empty()).then_some(editor)
     }
 
+    pub fn linked(&self) -> Option<Linked> {
+        let group = self.group.as_ref()?;
+        Some(Linked {
+            compact: self.script.text(),
+            first: group.rows.start,
+            last: group.rows.end - 1,
+            count: group.count,
+            name: self.event.name.clone(),
+            origin_name: self.origin.0.clone(),
+            origin_text: self.origin.1.text(),
+            automatic: self.default_name(),
+        })
+    }
+
+    // Rebuild the selection through the same checks as a visual repeat.
+    // Stale or invalid local data must never change the workout text.
+    pub fn relink(&mut self, saved: &Linked) {
+        if !(2..=99).contains(&saved.count) || saved.first > saved.last {
+            return;
+        }
+        let mut candidate = Self::new(self.event.clone(), self.from, self.fresh).unwrap();
+        candidate.script = Script::parse(&saved.compact);
+        if saved.last >= candidate.rows().len() {
+            return;
+        }
+        candidate.anchor = Some(saved.first);
+        candidate.at = saved.last;
+        let Some(group) = candidate.nested(saved.count) else {
+            return;
+        };
+        candidate.group = Some(group);
+        if candidate.expanded_count() > 2048
+            || candidate.expanded_text().trim_end() != self.event.description.trim_end()
+        {
+            return;
+        }
+        self.group = candidate.group;
+        self.script = candidate.script;
+        self.at = saved.first;
+        self.origin = if saved.name == self.event.name {
+            self.automatic = saved.automatic;
+            (saved.origin_name.clone(), Script::parse(&saved.origin_text))
+        } else {
+            (self.event.name.clone(), self.script.clone())
+        };
+    }
+
     /// Goes on with the workout as it was edited as text meanwhile.
     pub fn resume(self, event: PlanEvent) -> Option<Self> {
+        let linked = self.linked();
         let base = self.base;
         let mut undo = self.undo;
         undo.push(State {
@@ -138,10 +200,15 @@ impl Editor {
             at: self.at,
             pace: self.pace,
         });
-        Self::new(event, self.from, self.fresh).map(|editor| Self {
-            base,
-            undo,
-            ..editor
+        Self::new(event, self.from, self.fresh).map(|mut editor| {
+            if let Some(link) = linked {
+                editor.relink(&link);
+            }
+            Self {
+                base,
+                undo,
+                ..editor
+            }
         })
     }
 
@@ -336,7 +403,9 @@ impl Editor {
     }
 
     fn default_name(&self) -> bool {
-        self.fresh && self.origin.0 == DEFAULT_NAME && self.origin.1.text() == STEADY
+        (self.fresh || self.automatic)
+            && self.origin.0 == DEFAULT_NAME
+            && self.origin.1.text() == STEADY
     }
 
     /// Takes the text's numbers over into the workout, and the name along with them.
@@ -834,7 +903,7 @@ impl Editor {
                     Style::new().fg(PLAN).bold(),
                 ),
                 Span::raw(if self.group.is_some() {
-                    format!("{} · Enter keep expanded", keys::hints(keys::Scope::Set))
+                    format!("{} · Enter keep linked", keys::hints(keys::Scope::Set))
                 } else {
                     format!("hjkl · {} · ? help", keys::hints(keys::Scope::Step))
                 }),
@@ -1197,6 +1266,45 @@ mod tests {
         assert_eq!(e.script.blocks[0].count(), 99);
         press(&mut e, "i<<100\n");
         assert!(e.typing.is_some());
+    }
+    #[test]
+    fn saved_groups_follow_server_ids_and_roundtrip_without_rewriting_text() {
+        let mut e = editor(
+            "Sets 2x1m",
+            "2x\n- 1m 90% Pace\n- 30s 55% Pace\n\n- 2m 65% Pace",
+        );
+        let uid = uuid::Uuid::new_v4();
+        e.event.key = crate::workout::PlanKey::New(uid);
+        e.base.key = e.event.key;
+        press(&mut e, "vG3r");
+        let mut local = crate::local::Local::default();
+        local.remember(&e.event, e.linked());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("links");
+        local.save(&path).unwrap();
+        let mut local = crate::local::Local::load(&path).unwrap();
+        let mut sent = e.event.clone();
+        sent.key = crate::workout::PlanKey::Sent(91);
+        sent.uid = Some(uid);
+        let mut reopened = Editor::new(sent.clone(), e.from, false).unwrap();
+        reopened.relink(local.linked(&sent).unwrap());
+        assert_eq!(reopened.group, e.group);
+        press(&mut reopened, "j");
+        assert!(reopened.event.same(&sent));
+        press(&mut reopened, "k]+");
+        assert_eq!(reopened.event.name, "Sets 4x 3x1m");
+        assert_eq!(reopened.event.description.matches("3x").count(), 4);
+        local.remember(&reopened.event, reopened.linked());
+        assert!(local.linked(&sent).is_some());
+        let mut changed = sent.clone();
+        changed.description = changed.description.replace("90%", "95%");
+        assert!(local.linked(&changed).is_none());
+        let mut other = Editor::new(changed, e.from, false).unwrap();
+        other.relink(local.linked(&sent).unwrap());
+        assert!(other.group.is_none());
+        press(&mut reopened, "f");
+        local.remember(&reopened.event, reopened.linked());
+        assert!(local.linked(&reopened.event).is_none());
     }
     #[test]
     fn nested_sets_link_edits_until_expanded() {

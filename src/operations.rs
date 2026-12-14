@@ -333,6 +333,11 @@ impl View {
 
     fn take_week(&mut self, pick: &OtherWeek) {
         let (edits, locked) = self.week_edits(pick);
+        if pick.copy && self.fits(&edits) {
+            for ((src, _), (key, _)) in self.weeks_plans(pick.from).iter().zip(&edits) {
+                self.local.copy_link(src, *key);
+            }
+        }
         let n = edits.len();
         let week = self.report.weeks[pick.at].start.format("%m-%d");
         self.notice = Some(if !self.fits(&edits) {

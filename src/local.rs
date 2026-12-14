@@ -8,6 +8,8 @@ pub type Pins = BTreeMap<usize, usize>;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Local {
     runs: BTreeMap<String, Correction>,
+    #[serde(default)]
+    links: Vec<Link>,
     #[serde(skip)]
     pub dirty: bool,
 }
@@ -20,7 +22,58 @@ struct Correction {
     pins: Pins,
 }
 
+use crate::{
+    steps::Linked,
+    workout::{PlanEvent, PlanKey},
+};
+
+#[derive(Serialize, Deserialize)]
+struct Link {
+    key: PlanKey,
+    description: String,
+    set: Linked,
+}
+
+fn identity(event: &PlanEvent) -> PlanKey {
+    event.uid.map_or(event.key, PlanKey::New)
+}
+
 impl Local {
+    pub fn linked(&self, event: &PlanEvent) -> Option<&Linked> {
+        self.links
+            .iter()
+            .rev()
+            .find(|l| l.key == identity(event) && l.description == event.description.trim_end())
+            .map(|l| &l.set)
+    }
+
+    pub fn remember(&mut self, event: &PlanEvent, linked: Option<Linked>) {
+        let key = identity(event);
+        let description = event.description.trim_end();
+        let before = self.links.len();
+        self.links
+            .retain(|l| l.key != key || l.description != description);
+        self.dirty |= self.links.len() != before;
+        if let Some(set) = linked {
+            self.links.push(Link {
+                key,
+                description: description.into(),
+                set,
+            });
+            self.dirty = true;
+        }
+    }
+
+    pub fn copy_link(&mut self, source: &PlanEvent, key: PlanKey) {
+        if let Some(set) = self.linked(source).cloned() {
+            self.links.push(Link {
+                key,
+                description: source.description.trim_end().into(),
+                set,
+            });
+            self.dirty = true;
+        }
+    }
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),

@@ -346,6 +346,7 @@ impl View {
                 }
                 Pressed::Keep => {
                     if let Mode::Steps(editor) = std::mem::take(&mut self.mode) {
+                        self.local.remember(&editor.event, editor.linked());
                         self.keep(editor.event);
                     }
                 }
@@ -375,7 +376,12 @@ impl View {
     fn edit_steps(&mut self) {
         if let Some(event) = self.single() {
             match Editor::new(event, self.at(), false) {
-                Some(editor) => self.mode = Mode::Steps(Box::new(editor)),
+                Some(mut editor) => {
+                    if let Some(link) = self.local.linked(&editor.event) {
+                        editor.relink(link);
+                    }
+                    self.mode = Mode::Steps(Box::new(editor));
+                }
                 None => self.notice = Some("No steps here · E edits the text".into()),
             }
         }
@@ -587,6 +593,9 @@ impl View {
         if !self.fits(&edits) {
             self.notice = Some(PAST.into());
             return;
+        }
+        for (src, (key, _)) in register.events.iter().zip(&edits) {
+            self.local.copy_link(src, *key);
         }
         // The cursor stays where the paste began, so pasting again lands on the same days.
         let first = edits[0].0;
