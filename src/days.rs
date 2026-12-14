@@ -458,7 +458,8 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
                     put(buf, km_x, y, 7, Line::styled(value, style).right_aligned());
                 }
                 if load {
-                    let value = session.load.map_or("–".into(), |l| format!("L{l:.0}"));
+                    let none = if color == PLAN { "L?" } else { "–" };
+                    let value = session.load.map_or(none.into(), |l| format!("L{l:.0}"));
                     put(buf, load_x, y, 4, Line::styled(value, style));
                 }
                 if profile_w > 0 {
@@ -535,7 +536,7 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
         pair(
             "Load",
             format!("{:.0}", week_data.actual.load),
-            format!("{:.0}", week_data.plan.load),
+            week_data.plan.show_load(),
         ),
     ]
     .concat();
@@ -745,7 +746,7 @@ fn plan_card(plan: &Planned, copies: &str, area: Rect, buf: &mut Buffer, missed:
     let load = plan
         .session
         .load
-        .map_or(String::new(), |l| format!(" L{l:.0}"));
+        .map_or(" L?".into(), |l| format!(" L{l:.0}"));
     let room =
         usize::from(inner.width).saturating_sub(load.chars().count() + copies.chars().count());
     sides(
@@ -782,6 +783,11 @@ fn week_card(report: &Report, week: usize, area: Rect, buf: &mut Buffer) {
     for (n, (label, get, show)) in metrics.into_iter().enumerate() {
         let y = inner.y + 2 + 4 * n as u16;
         let (actual, plan) = (get(&data.actual), get(&data.plan));
+        let more = if label == "Load" && data.plan.partial {
+            "+"
+        } else {
+            ""
+        };
         let percent = (plan > 0.0).then(|| 100.0 * actual / plan);
         sides(
             buf,
@@ -808,7 +814,7 @@ fn week_card(report: &Report, week: usize, area: Rect, buf: &mut Buffer) {
         Paragraph::new(Line::from(vec![
             Span::styled(show(actual), ACTUAL),
             Span::styled(" / ", EDGE),
-            Span::styled(show(plan), PLAN),
+            Span::styled(show(plan) + more, PLAN),
         ]))
         .render(Rect::new(inner.x, y + 2, inner.width, 1), buf);
     }

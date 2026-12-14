@@ -24,8 +24,8 @@ use crate::{
     days::Pick,
     detail::{self, Cursor, Load},
     draft::{Change, Draft},
-    journal,
-    planner::{Job, Mode, Register, Repeat, Selection, Sent, letter},
+    external, journal,
+    planner::{Job, Mode, Register, Repeat, Selection, Sent, Writing, letter},
     settings::Settings,
     sheet::Conflicts,
     ui::{self, ACCENT, DAYS, PANEL_NAMES},
@@ -76,6 +76,8 @@ pub struct View {
     pub mode: Mode,
     /// Waiting for the event loop to start it.
     pub job: Option<Job>,
+    /// Waiting for the event loop to open the editor.
+    pub writing: Option<Writing>,
 }
 
 struct Zoom {
@@ -115,6 +117,7 @@ impl View {
             last: None,
             mode: Mode::Normal,
             job: None,
+            writing: None,
         }
     }
 
@@ -471,7 +474,7 @@ impl View {
             let keys = match self.focus {
                 0 => "j/k weeks · Enter days · y yank · d delete · p paste · V select",
                 DAYS => {
-                    "hjkl workouts · H/L weeks · Enter open · y yank · d delete · p paste · m move · v/V select"
+                    "hjkl workouts · H/L weeks · Enter open · E as text · y yank · d delete · p paste · m move · v/V select"
                 }
                 2 | 3 => "h/l weeks · Enter zoom",
                 _ => "h/l days · H/L weeks · Enter zoom",
@@ -682,6 +685,11 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
         let (sender, receiver) = mpsc::channel();
         let mut dirty = true;
         loop {
+            if let Some(writing) = view.writing.take() {
+                let result = external::run(&mut terminal, &writing.text)?;
+                view.written(writing, result);
+                dirty = true;
+            }
             start(&mut view, &api, &sender);
             for id in view.wanted() {
                 if !streams.contains_key(&id) {
@@ -1127,6 +1135,55 @@ mod tests {
         assert!(footer(&view).contains("locked · y still copies it"));
         type_keys(&mut view, "ylljp");
         assert!(plans(&view).contains(&(28, "Easy 50m".into())));
+    }
+
+    #[test]
+    fn text_from_the_editor_updates_the_plan_or_says_what_is_wrong() {
+        let mut view = drafting();
+        view.go(33);
+        view.press(char_key('E'));
+        let writing = view.writing.take().unwrap();
+        assert_eq!(writing.text, "name: Sub-T 4x6m\ndate: 2026-12-05\n\n\n");
+        let text = "name: Sub-T 4x6m\ndate: 2026-12-05\n\n4x\n- 6mm 95% Pace\n- 1m 60% Pace\n";
+        view.written(writing, Ok(Some(text.into())));
+        assert!(
+            footer(&view).contains("Line 5: \"6mm\" isn't a duration"),
+            "{}",
+            footer(&view)
+        );
+        type_keys(&mut view, "\n");
+        let writing = view.writing.take().unwrap();
+        assert_eq!(writing.text, text, "what was typed is not lost");
+        let text = text.replace("6mm", "6m").replace("12-05", "12-07");
+        view.written(writing, Ok(Some(text)));
+        assert_eq!(view.day, 35, "the cursor follows a new date");
+        let plan = &view.report.calendar[35].plans[0];
+        assert_eq!(
+            (plan.session.secs, plan.session.load),
+            (1_680.0, Some(38.0))
+        );
+        assert_eq!(plan.mark, crate::draft::Mark::Changed);
+
+        type_keys(&mut view, "E");
+        let writing = view.writing.take().unwrap();
+        let power = writing.text.replace("95% Pace", "95%");
+        view.written(writing, Ok(Some(power)));
+        assert_eq!(view.report.weeks[5].plan.show_load(), "0+");
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal
+            .draw(|f| view.draw(f, &HashMap::new(), true))
+            .unwrap();
+        assert!(screen(&terminal).contains("L?"));
+        type_keys(&mut view, "E");
+        let writing = view.writing.take().unwrap();
+        let far = writing.text.replace("2026", "2031");
+        view.written(writing, Ok(Some(far)));
+        assert!(footer(&view).contains("Past the loaded weeks"));
+        type_keys(&mut view, "\x1buu");
+        assert!(view.draft.changes.is_empty());
+        view.go(32);
+        type_keys(&mut view, "E");
+        assert!(view.writing.is_none() && footer(&view).contains("locked"));
     }
 
     #[test]

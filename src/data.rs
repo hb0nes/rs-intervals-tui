@@ -18,11 +18,19 @@ pub struct Totals {
     pub hours: f64,
     pub easy: f64,
     pub hard: f64,
+    /// Some workout's load isn't known, so `load` leaves it out.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl Totals {
     pub fn easy_share(&self) -> Option<f64> {
         (self.easy + self.hard > 0.0).then(|| 100.0 * self.easy / (self.easy + self.hard))
+    }
+
+    /// The load, with a `+` when it leaves out a workout.
+    pub fn show_load(&self) -> String {
+        format!("{:.0}{}", self.load, if self.partial { "+" } else { "" })
     }
 
     fn add(
@@ -96,6 +104,23 @@ fn zone_of(bounds: &[f64], value: f64) -> Option<u8> {
     })
 }
 
+/// One step with what it adds to the workout.
+#[derive(Clone)]
+struct Leaf {
+    secs: f64,
+    meters: f64,
+    percent: Option<f64>,
+    zone: Option<u8>,
+    /// Its target is heart rate or power.
+    other: bool,
+}
+
+impl Leaf {
+    fn bar(&self) -> (f64, u8) {
+        (self.secs, self.zone.unwrap_or(0))
+    }
+}
+
 impl Zones {
     pub fn pace_zone(&self, percent: f64) -> Option<u8> {
         zone_of(&self.pace, percent)
@@ -126,7 +151,9 @@ impl Zones {
                     *secs += zone.secs;
                 }
             }
-            self.steps(&doc.steps, 0, &mut metrics.steps, &mut metrics.profile);
+            let mut leaves = Vec::new();
+            self.steps(&doc.steps, 0, &mut metrics.steps, &mut leaves);
+            metrics.profile = leaves.iter().map(Leaf::bar).collect();
             if metrics.profile.is_empty() {
                 metrics.profile = (1..).zip(metrics.zones).map(|(z, s)| (s, z)).collect();
                 metrics.profile.retain(|&(secs, _)| secs > 0.0);
@@ -154,7 +181,64 @@ impl Zones {
         })
     }
 
-    fn steps(&self, raw: &[RawStep], depth: u8, out: &mut Vec<Step>, profile: &mut Vec<(f64, u8)>) {
+    /// What Intervals.icu would compute for these steps.
+    pub(crate) fn measure(&self, raw: &[RawStep]) -> Metrics {
+        let mut metrics = Metrics::default();
+        let mut leaves = Vec::new();
+        self.steps(raw, 0, &mut metrics.steps, &mut leaves);
+        let (mut paced, mut effort) = (0.0, 0.0);
+        for leaf in &leaves {
+            metrics.secs += leaf.secs;
+            metrics.meters += leaf.meters;
+            if let Some(percent) = leaf.percent {
+                paced += leaf.secs;
+                effort += leaf.secs * percent;
+            }
+            if let Some(z) = leaf
+                .zone
+                .and_then(|z| metrics.zones.get_mut(z as usize - 1))
+            {
+                *z += leaf.secs;
+            }
+        }
+        // Power and heart rate count differently there, so a workout with those has no load here.
+        if paced > 0.0 && !leaves.iter().any(|l| l.other) {
+            let mean = effort / paced;
+            metrics.load = Some((paced / 3_600.0 * mean * mean / 100.0).round());
+        }
+        metrics.profile = leaves.iter().map(Leaf::bar).collect();
+        metrics
+    }
+
+    /// Percent of threshold speed at both ends of a pace target.
+    fn percent(&self, target: &Target) -> Option<[f64; 2]> {
+        let first = target.start.or(target.value)?;
+        let last = target.end.unwrap_or(first);
+        let bound = |zone: f64| self.pace.get(zone as usize - 1).copied();
+        let meters = match target.units.as_str() {
+            "%pace" => return Some([first, last]),
+            // The outer zones have no outer bound; these are the server's.
+            "pace_zone" if first >= 1.0 && last >= 1.0 => {
+                let low = match first {
+                    1.0 => 0.8 * bound(1.0)?,
+                    _ => bound(first - 1.0)?,
+                };
+                let high = if last as usize >= self.pace.len() {
+                    1.1 * bound(last - 1.0)?
+                } else {
+                    bound(last)?
+                };
+                return Some([low, high]);
+            }
+            "secs/km" => 1_000.0,
+            "secs/mi" => 1_609.34,
+            _ => return None,
+        };
+        let percent = |secs: f64| Some(100.0 * meters / secs / self.threshold?);
+        Some([percent(first)?, percent(last)?])
+    }
+
+    fn steps(&self, raw: &[RawStep], depth: u8, out: &mut Vec<Step>, leaves: &mut Vec<Leaf>) {
         for step in raw {
             if !step.steps.is_empty() {
                 let reps = step.reps.unwrap_or(1).max(1);
@@ -170,24 +254,19 @@ impl Zones {
                 let mut once = Vec::new();
                 self.steps(&step.steps, depth + 1, out, &mut once);
                 for _ in 0..reps {
-                    profile.extend_from_slice(&once);
+                    leaves.extend_from_slice(&once);
                 }
                 continue;
             }
-            let target = step.pace.as_ref();
-            let pace = target
-                .filter(|t| t.units == "%pace")
-                .and_then(|t| Some([t.start.or(t.value)?, t.end.or(t.value)?]));
-            let zone = match target {
-                Some(t) if t.units == "pace_zone" => t.value.or(t.start).map(|z| z as u8),
-                _ => pace.and_then(|[a, b]| self.pace_zone((a + b) / 2.0)),
-            };
+            let pace = step.pace.as_ref().and_then(|t| self.percent(t));
+            let percent = pace.map(|[a, b]| (a + b) / 2.0);
+            let zone = percent.and_then(|p| self.pace_zone(p));
             let secs = step.duration.filter(|&d| d > 0.0).unwrap_or_else(|| {
-                let percent = pace.map_or(80.0, |[a, b]| (a + b) / 2.0);
                 step.distance
-                    .zip(self.pace_at(percent))
-                    .map_or(0.0, |(m, pace)| m / 1_000.0 * pace)
+                    .zip(self.pace_at(percent.unwrap_or(80.0)))
+                    .map_or(0.0, |(m, pace)| (m / 1_000.0 * pace).round())
             });
+            let speed = percent.zip(self.threshold).map(|(p, t)| p / 100.0 * t);
             let label = match (step.intensity.as_deref(), step.warmup, step.cooldown) {
                 (_, true, _) => "Warmup".into(),
                 (_, _, true) => "Cooldown".into(),
@@ -203,12 +282,18 @@ impl Zones {
                 depth,
                 label,
                 secs,
-                meters: step.duration.is_none().then_some(step.distance).flatten(),
+                meters: step.distance,
                 pace,
                 zone,
                 reps: None,
             });
-            profile.push((secs, zone.unwrap_or(0)));
+            leaves.push(Leaf {
+                secs,
+                meters: (step.distance).unwrap_or_else(|| speed.unwrap_or_default() * secs),
+                percent,
+                zone,
+                other: pace.is_none() && (step.hr.is_some() || step.power.is_some()),
+            });
         }
     }
 
@@ -350,28 +435,31 @@ struct Doc {
     steps: Vec<RawStep>,
 }
 
-#[derive(Deserialize)]
-struct RawStep {
-    duration: Option<f64>,
-    distance: Option<f64>,
-    reps: Option<u32>,
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct RawStep {
+    pub duration: Option<f64>,
+    pub distance: Option<f64>,
+    pub reps: Option<u32>,
     #[serde(default)]
-    steps: Vec<RawStep>,
-    pace: Option<Target>,
-    text: Option<String>,
-    intensity: Option<String>,
+    pub steps: Vec<RawStep>,
+    pub pace: Option<Target>,
+    pub hr: Option<Target>,
+    pub power: Option<Target>,
+    pub text: Option<String>,
+    pub intensity: Option<String>,
     #[serde(default)]
-    warmup: bool,
+    pub warmup: bool,
     #[serde(default)]
-    cooldown: bool,
+    pub cooldown: bool,
 }
 
-#[derive(Deserialize)]
-struct Target {
-    units: String,
-    value: Option<f64>,
-    start: Option<f64>,
-    end: Option<f64>,
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub(crate) struct Target {
+    #[serde(default)]
+    pub units: String,
+    pub value: Option<f64>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -750,6 +838,7 @@ impl Report {
                 extra[i] += m.load.unwrap_or_default();
                 let zones = m.zones.iter().enumerate().map(|(z, &secs)| (z < 2, secs));
                 week.plan.add((m.secs, m.meters, m.load), zones);
+                week.plan.partial |= m.load.is_none();
             }
             out.calendar[i].plans.push(Planned {
                 key: event.key,

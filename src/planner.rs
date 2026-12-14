@@ -34,6 +34,14 @@ pub enum Mode {
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
     Carry(Carry),
+    /// Text from the editor that can't be read, and why.
+    Broken(Box<Writing>, String),
+}
+
+/// A workout on its way through the user's editor, with the text to start from.
+pub struct Writing {
+    event: PlanEvent,
+    pub text: String,
 }
 
 /// Workouts picked up with `m`, drawn where they would land.
@@ -178,6 +186,12 @@ impl View {
             'd' => self.delete(),
             'p' => self.paste(),
             'm' => self.pick_up(),
+            'E' if self.focus == DAYS => {
+                if let Some(event) = self.single() {
+                    let text = event.to_file();
+                    self.writing = Some(Writing { event, text });
+                }
+            }
             '.' => match self.last {
                 Some(Repeat::Delete) => self.delete(),
                 Some(Repeat::Paste) => self.paste(),
@@ -232,8 +246,51 @@ impl View {
                 _ if stop => self.put_back(),
                 _ => {}
             },
+            Mode::Broken(..) => match key.code {
+                KeyCode::Enter => {
+                    if let Mode::Broken(writing, _) = std::mem::take(&mut self.mode) {
+                        self.writing = Some(*writing);
+                    }
+                }
+                KeyCode::Esc => self.mode = Mode::Normal,
+                _ if stop => self.mode = Mode::Normal,
+                _ => {}
+            },
         }
         true
+    }
+
+    /// The workout under the cursor, if it can be changed.
+    fn single(&mut self) -> Option<PlanEvent> {
+        self.selection = None;
+        let (open, locked) = self.targets();
+        self.notice = self.skipped(open.len(), locked.len());
+        self.planned(*open.first()?)
+    }
+
+    /// Takes in what came out of the editor: no text means nothing was changed.
+    pub fn written(&mut self, writing: Writing, result: Result<Option<String>, String>) {
+        let text = match result {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(err) => {
+                self.notice = Some(format!("Couldn't edit the workout: {err}"));
+                return;
+            }
+        };
+        let event = writing.event;
+        let problem = match event.read_file(&text, &self.base.zones) {
+            Ok(event) if self.report.day_index(event.day()).is_some() => {
+                let key = event.key;
+                if self.edit(vec![(key, Some(event))]) {
+                    self.seek(key);
+                }
+                return;
+            }
+            Ok(_) => PAST.into(),
+            Err(problem) => problem,
+        };
+        self.mode = Mode::Broken(Box::new(Writing { event, text }), problem);
     }
 
     /// Days a movement key stands for in the panel the cursor is in.
@@ -745,6 +802,10 @@ impl View {
                 }));
                 lines.push(Line::from(spans));
             }
+            Mode::Broken(_, problem) => lines.push(Line::from(vec![
+                bold(format!(" {problem} ")),
+                Span::raw(" Enter edit again · Esc drop the edit"),
+            ])),
             Mode::Quit => lines.push(Line::from(vec![
                 bold(format!(" {} ", count(changes, "unsent change"))),
                 Span::raw(" w send · d discard · Esc stay"),
@@ -778,9 +839,9 @@ impl View {
         let week = self.day / 7;
         let (old, new) = (&self.base.weeks[week], &self.report.weeks[week]);
         let mut out = String::new();
-        let (a, b) = (old.plan.load.round(), new.plan.load.round());
+        let (a, b) = (old.plan.show_load(), new.plan.show_load());
         if a != b {
-            out += &format!(" · load {a:.0} → {b:.0}");
+            out += &format!(" · load {a} → {b}");
         }
         let form = |report: &Report| {
             let mut days = (7 * week..7 * week + 7).rev();

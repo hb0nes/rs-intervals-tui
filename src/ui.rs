@@ -117,7 +117,9 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, pick: Option<Pick>) {
     let inner = block.inner(area);
     block.render(area, buf);
     let compact = area.width < TABLE;
-    let widths = [7, 7, 6, 7, 7, 9, 9, 8, 15].map(Constraint::Length);
+    // A `+` behind the load needs room, which the plan's shares have to spare.
+    let partial = u16::from(report.weeks.iter().any(|w| w.plan.partial));
+    let widths = [7, 7 + partial, 6, 7, 7, 9, 9 - partial, 8, 15].map(Constraint::Length);
     let rows = report.weeks.iter().enumerate().map(|(i, week)| {
         let actual = &week.actual;
         let plan = &week.plan;
@@ -146,7 +148,7 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, pick: Option<Pick>) {
         );
         // Unsent changes: `~`, where a space stands otherwise.
         let label = label + if week.drafted { "~" } else { " " };
-        let load = pair(actual, plan, |t| t.load);
+        let load = pair(actual, plan, |t| t.load) + if plan.partial { "+" } else { "" };
         let km = pair(actual, plan, |t| t.km);
         let easy = pair(actual, plan, |t| t.easy);
         let hard = pair(actual, plan, |t| t.hard);
@@ -669,6 +671,7 @@ mod tests {
                 hours: (easy + hard) / 60.,
                 easy,
                 hard,
+                partial: false,
             };
             if i <= 4 {
                 w.actual = totals([40., 46., 38., 44., 8.][i], 206. - i as f64 * 6., 66.);

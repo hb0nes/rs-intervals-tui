@@ -143,7 +143,11 @@ pub fn effects(base: &Report, report: &Report) -> Vec<Row> {
         rows.push(Row::new(vec![
             Span::raw(format!("{}  ", new.start.format("%m-%d"))),
             muted("load "),
-            Span::raw(format!("{:.0} → {:.0}   ", old.plan.load, new.plan.load)),
+            Span::raw(format!(
+                "{} → {}   ",
+                old.plan.show_load(),
+                new.plan.show_load()
+            )),
             muted("easy/hard "),
             Span::raw(format!("{} → {}", share(&old.plan), share(&new.plan))),
         ]));

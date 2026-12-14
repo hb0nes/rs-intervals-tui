@@ -54,9 +54,11 @@ Checked against all 51 planned workouts from 2026-11-06 to 2026-12-27.
 | Load | `round(hours * m * m / 100)`, `m` = time-weighted mean of each step's pace range midpoint, in % of threshold | 51 of 51 |
 | Minutes per zone | each step's whole duration goes to the zone of its range midpoint | 51 of 51 |
 | Fitness, fatigue | `x += (load - x) * (1 - exp(-1 / n))`, `n` = 42 and 7 | within 0.00001 over 17 days |
-| Distance | `m / 100 * threshold * seconds` | up to 286 m too long; the website counts walking rests as shorter |
+| Distance | `m / 100 * threshold * seconds` | exact under today's threshold; workouts saved under an older one keep their old distance on the website until edited |
 
-So load, easy/hard and Form in a draft are exact. Distance is shown with a `~` until sent.
+So everything a draft shows is exact. Distances given in a step count as they are, with their time
+rounded to the second. `z2 Pace` runs between that zone's bounds; zone 1 starts at 80% of its upper
+bound and zone 7 ends at 110% of its lower one.
 
 ## 4. Model
 
@@ -105,7 +107,10 @@ enum Span { Days, Weeks(u16) }
 
 | File | Role |
 |---|---|
-| `src/workout.rs` (new) | Pure. Workout text to lines and back, metrics, scaling, progression |
+| `src/workout.rs` (new) | Pure. A planned workout, scaling, progression |
+| `src/script.rs` (new) | Pure. Workout text to steps and back |
+| `src/external.rs` (new) | Hands the terminal to `$EDITOR` and takes it back |
+| `src/planner.rs` (new) | The draft's keys and modes on the dashboard |
 | `src/draft.rs` (new) | Pure. Draft, undo, register, diff for the review, conflict merge |
 | `src/api.rs` (new) | All network access, and the only place that reads `INTERVALS_API_KEY` |
 | `src/journal.rs` (new) | Sent changes on disk |
@@ -121,6 +126,8 @@ enum Span { Days, Weeks(u16) }
 | Fuzzy search | `nucleo-matcher` | Helix's matcher |
 | Text fields | `tui-input` | Cursor and Unicode handling is solved |
 | Ids, temp file | `uuid` v4, `tempfile` | Standard |
+| Ctrl-C while the editor runs | `signal-hook` | It must not take the draft along; crossterm brings the crate already |
+| Authorization header | `base64` | Standard |
 | Workout text | Written here | No Rust crate reads it, and the API has no endpoint that parses without saving |
 
 ## 5. Keys
@@ -254,7 +261,11 @@ back byte for byte, including anything this parser does not know.
 
 Understood: headings, `Nx`, and `- <duration> [words] <target> [Pace] [n% HR] [intensity=kind]`, with
 durations such as `11m`, `1m30s`, `45s`, `1h5m` and distances in `km` and `mtr`, and targets as
-`72-76% Pace`, `95% Pace`, `z2 Pace` or the same without `Pace`, which means power.
+`72-76% Pace`, `95% Pace`, `z2 Pace`, `5:30/km` or the same without `Pace`, which means power.
+
+As on the server, a block of steps ends at an empty line, and `Nx`, `Warmup` and `Cooldown` count only
+above the first step of a block. `400m` is 400 minutes; metres are `400mtr`. Steps the server would
+silently drop, such as `- stretch` or `- 10min 75% Pace`, are reported when an edit adds them.
 
 A workout with a line or a power target that gives no pace still sends fine. Its load shows `L?`, week
 totals leave it out and say so with a trailing `+`, and the server's number replaces it after sending.
@@ -329,7 +340,7 @@ Intervals.icu plans.
 | 1 | Draft and delete | done |
 | 2 | Sending | done |
 | 3 | Select, yank, paste, move | done |
-| 4 | Workout text and `E` | not started |
+| 4 | Workout text and `E` | done |
 | 5 | Step editor and new workouts | not started |
 | 6 | Palette, scale, progress, swap | not started |
 | 7 | Library | not started |
@@ -355,7 +366,7 @@ edit made on the website in between is reported instead of overwritten.
 *Done when:* `V y j p :w` on the overview copies a finished week into an empty one, weekday to weekday, and
 pasting twice leaves two of each.
 
-**4. Workout text and `E`.** `workout.rs` with metrics. Tests: every line shape in the account returns
+**4. Workout text and `E`.** `script.rs` with metrics. Tests: every line shape in the account returns
 unchanged, and computed load and zones equal the server's for the cases in section 3.
 *Done when:* changing `12m` to `10m` in the editor updates load, profile and Form before sending, and the
 server's load after sending is the same number.

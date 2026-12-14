@@ -6,7 +6,10 @@ use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::data::Step;
+use crate::{
+    data::{Step, Zones},
+    script::Script,
+};
 
 /// Server id, or a uuid made here for a workout that has not been sent yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -66,5 +69,93 @@ impl PlanEvent {
             && self.name == other.name
             && self.description == other.description
             && self.extra == other.extra
+    }
+
+    /// This workout with other text, and the numbers that go with it.
+    pub fn with_text(&self, description: String, zones: &Zones) -> Self {
+        Self {
+            metrics: zones.measure(&Script::parse(&description).steps()),
+            description,
+            ..self.clone()
+        }
+    }
+
+    /// The file an editor gets.
+    pub fn to_file(&self) -> String {
+        let text = self.description.replace("\r\n", "\n");
+        format!("name: {}\ndate: {}\n\n{text}\n", self.name, self.day())
+    }
+
+    /// Reads that file back, or says what is wrong with it.
+    pub fn read_file(&self, file: &str, zones: &Zones) -> Result<Self, String> {
+        let file = file.replace("\r\n", "\n");
+        let mut event = self.clone();
+        let mut body = None;
+        for (i, line) in file.split_inclusive('\n').enumerate() {
+            let start = line.as_ptr() as usize - file.as_ptr() as usize + line.len();
+            let wrong = |what: &str| Err(format!("Line {}: {what}", i + 1));
+            let line = line.trim();
+            if line.is_empty() {
+                body = Some((i + 1, &file[start..]));
+                break;
+            }
+            match line
+                .split_once(':')
+                .map(|(key, value)| (key.trim(), value.trim()))
+            {
+                Some(("name", "")) => return wrong("the name is empty"),
+                Some(("name", name)) => event.name = name.into(),
+                Some(("date", date)) => match date.parse::<NaiveDate>() {
+                    Ok(date) => event.start = date.and_time(self.start.time()),
+                    Err(_) => return wrong(&format!("\"{date}\" isn't a date like 2026-12-31")),
+                },
+                _ => return wrong("only name: and date: go above the empty line"),
+            }
+        }
+        let (above, body) = body.unwrap_or((0, ""));
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        if body == self.description.replace("\r\n", "\n") {
+            return Ok(event);
+        }
+        if let Some((line, what)) = Script::parse(body).problem(&self.description) {
+            return Err(format!("Line {}: {what}", above + line + 1));
+        }
+        Ok(event.with_text(body.into(), zones))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_comes_back_as_the_workout_it_describes() {
+        let zones = Zones::default();
+        let event = crate::draft::tests::event(1, 4, "Sub-T 2x12m").with_text(
+            "\nWarmup\n- 11m normal 72-76% Pace\n\n2x\n- 12m 94-96% Pace\n- 2m 1-60% Pace".into(),
+            &zones,
+        );
+        let file = event.to_file();
+        assert!(event.read_file(&file, &zones).unwrap().same(&event));
+        let shorter = file.replace("12m 94", "10m 94").replace("2x12m", "2x10m");
+        let edited = event
+            .read_file(&shorter.replace("12-04", "12-06"), &zones)
+            .unwrap();
+        assert_eq!(edited.name, "Sub-T 2x10m");
+        assert_eq!(edited.day().to_string(), "2026-12-06");
+        assert_eq!(edited.metrics.secs, event.metrics.secs - 240.0);
+        assert!(edited.metrics.load < event.metrics.load);
+        assert_eq!(edited.description, event.description.replace("12m", "10m"));
+        let wrong = |from: &str, to: &str| {
+            let result = event.read_file(&file.replace(from, to), &zones);
+            result.map(|_| ()).unwrap_err()
+        };
+        assert_eq!(
+            wrong("12m 94", "12mm 94"),
+            "Line 9: \"12mm\" isn't a duration"
+        );
+        assert!(wrong("2026-12-04", "friday").starts_with("Line 2: \"friday\""));
+        assert!(wrong("Sub-T 2x12m", "").starts_with("Line 1: the name"));
+        assert!(wrong("\n\n\nWarmup", "\nWarmup").starts_with("Line 3: only name"));
     }
 }

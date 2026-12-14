@@ -4,10 +4,13 @@ mod data;
 mod days;
 mod detail;
 mod draft;
+mod external;
 mod graph;
 mod interactive;
 mod journal;
 mod planner;
+#[allow(dead_code)] // The step editor uses the rest.
+mod script;
 mod settings;
 mod sheet;
 mod theme;
