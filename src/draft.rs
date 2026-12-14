@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::workout::{PlanEvent, PlanKey};
 
@@ -134,17 +135,71 @@ impl Draft {
         Some(at)
     }
 
-    /// After a refresh: a workout deleted here that is gone there too needs nothing more.
+    /// After a refresh: a workout deleted here that is gone there too needs nothing more, and
+    /// one whose creation went through while the answer got lost continues under its server id.
     pub fn settle(&mut self, events: &[PlanEvent]) {
         self.changes
             .retain(|key, c| c.now.is_some() || events.iter().any(|e| e.key == *key));
+        for event in events {
+            let made = event
+                .uid
+                .and_then(|id| self.changes.remove(&PlanKey::New(id)));
+            if let Some(now) = made.and_then(|c| c.now).filter(|now| !now.same(event)) {
+                let now = Some(PlanEvent {
+                    key: event.key,
+                    ..now
+                });
+                let base = Some(event.clone());
+                self.changes.insert(event.key, Change { base, now });
+            }
+        }
+    }
+
+    /// Drops what has been sent. What came before can no longer be undone here: the server
+    /// has it, and the journal takes it back.
+    pub fn sent(&mut self, keys: impl Iterator<Item = PlanKey>) {
+        for key in keys {
+            self.changes.remove(&key);
+        }
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    /// Settles a conflict with the server's version: `mine` goes over it, or is dropped for it.
+    pub fn resolve(&mut self, key: PlanKey, theirs: Option<PlanEvent>, mine: bool) {
+        let Some(change) = self.changes.remove(&key) else {
+            return;
+        };
+        let Some(now) = change.now.filter(|_| mine) else {
+            // Deleting what they changed still deletes it.
+            if let Some(theirs) = theirs.filter(|_| mine) {
+                let base = Some(theirs);
+                self.changes.insert(key, Change { base, now: None });
+            }
+            return;
+        };
+        match theirs {
+            Some(base) if base.same(&now) => {}
+            Some(base) => {
+                let change = Change {
+                    base: Some(base),
+                    now: Some(now),
+                };
+                self.changes.insert(key, change);
+            }
+            // Gone there, so keeping it means making it again.
+            None => {
+                let key = PlanKey::New(Uuid::new_v4());
+                let now = Some(PlanEvent { key, ..now });
+                self.changes.insert(key, Change { base: None, now });
+            }
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use uuid::Uuid;
 
     pub(crate) fn event(id: i64, day: u32, name: &str) -> PlanEvent {
         PlanEvent {
@@ -163,6 +218,35 @@ pub(crate) mod tests {
         date: NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
         pair: 1,
     };
+
+    #[test]
+    fn conflicts_resolve_either_way_and_lost_answers_settle() {
+        let events = [event(1, 4, "Easy 50m"), event(2, 5, "Sub-T 4x6m")];
+        let theirs = event(1, 4, "Easy 60m");
+        let key = PlanKey::Sent(1);
+        let mut draft = Draft::default();
+        let moved = event(1, 6, "Easy 50m");
+        draft.apply(AT, &events, [(key, Some(moved.clone()))]);
+        let mut mine = draft.clone();
+        mine.resolve(key, Some(theirs.clone()), true);
+        let change = &mine.changes[&key];
+        assert_eq!(change.base.as_ref().unwrap().name, "Easy 60m");
+        assert_eq!(change.now.as_ref().unwrap().day(), moved.day());
+        let mut gone = draft.clone();
+        gone.resolve(key, None, true);
+        let (new, change) = gone.changes.first_key_value().unwrap();
+        assert!(matches!(new, PlanKey::New(_)) && change.mark() == Mark::New);
+        draft.resolve(key, Some(theirs), false);
+        assert!(draft.changes.is_empty());
+
+        let PlanKey::New(id) = *new else { panic!() };
+        let made = PlanEvent {
+            uid: Some(id),
+            ..event(9, 6, "Easy 50m")
+        };
+        gone.settle(&[made]);
+        assert!(gone.changes.is_empty(), "it was created after all");
+    }
 
     #[test]
     fn edits_undo_redo_and_cancel_out() {

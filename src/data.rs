@@ -1,15 +1,11 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    env,
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Days, NaiveDate, NaiveDateTime};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::{
+    api::Api,
     draft::{Changes, Mark},
     workout::{Metrics, PlanEvent, PlanKey},
 };
@@ -111,6 +107,109 @@ impl Zones {
 
     pub fn hr_zone(&self, bpm: f64) -> Option<u8> {
         zone_of(&self.hr, bpm)
+    }
+
+    pub(crate) fn plan_event(&self, event: &mut Workout) -> Result<PlanEvent> {
+        let mut metrics = Metrics {
+            secs: event.moving_time.unwrap_or_default(),
+            meters: event.distance.unwrap_or_default(),
+            load: event.load,
+            ..Metrics::default()
+        };
+        if let Some(doc) = &event.workout_doc {
+            for zone in doc.zones.iter().flatten() {
+                let n = zone.id.trim_start_matches('Z').parse::<usize>();
+                if let Some(secs) = n
+                    .ok()
+                    .and_then(|n| metrics.zones.get_mut(n.checked_sub(1)?))
+                {
+                    *secs += zone.secs;
+                }
+            }
+            self.steps(&doc.steps, 0, &mut metrics.steps, &mut metrics.profile);
+            if metrics.profile.is_empty() {
+                metrics.profile = (1..).zip(metrics.zones).map(|(z, s)| (s, z)).collect();
+                metrics.profile.retain(|&(secs, _)| secs > 0.0);
+            }
+        }
+        Ok(PlanEvent {
+            key: PlanKey::Sent(event.id.as_i64().unwrap_or_default()),
+            start: NaiveDateTime::parse_from_str(&event.start_date_local, "%Y-%m-%dT%H:%M:%S")
+                .context("Invalid Intervals.icu workout date")?,
+            sport: event.sport.clone().unwrap_or_else(|| "Run".into()),
+            name: event.name.clone().unwrap_or_else(|| "Run".into()),
+            description: event.description.take().unwrap_or_default(),
+            metrics,
+            paired: event.paired_activity_id.is_some(),
+            updated: event.updated.take(),
+            uid: event
+                .rest
+                .get("external_id")
+                .and_then(|id| id.as_str()?.parse().ok()),
+            extra: EXTRA
+                .iter()
+                .filter_map(|&k| Some((k.into(), event.rest.remove(k)?)))
+                .filter(|(_, v): &(String, _)| !v.is_null())
+                .collect(),
+        })
+    }
+
+    fn steps(&self, raw: &[RawStep], depth: u8, out: &mut Vec<Step>, profile: &mut Vec<(f64, u8)>) {
+        for step in raw {
+            if !step.steps.is_empty() {
+                let reps = step.reps.unwrap_or(1).max(1);
+                out.push(Step {
+                    depth,
+                    label: format!("{reps}×"),
+                    secs: 0.0,
+                    meters: None,
+                    pace: None,
+                    zone: None,
+                    reps: Some(reps),
+                });
+                let mut once = Vec::new();
+                self.steps(&step.steps, depth + 1, out, &mut once);
+                for _ in 0..reps {
+                    profile.extend_from_slice(&once);
+                }
+                continue;
+            }
+            let target = step.pace.as_ref();
+            let pace = target
+                .filter(|t| t.units == "%pace")
+                .and_then(|t| Some([t.start.or(t.value)?, t.end.or(t.value)?]));
+            let zone = match target {
+                Some(t) if t.units == "pace_zone" => t.value.or(t.start).map(|z| z as u8),
+                _ => pace.and_then(|[a, b]| self.pace_zone((a + b) / 2.0)),
+            };
+            let secs = step.duration.filter(|&d| d > 0.0).unwrap_or_else(|| {
+                let percent = pace.map_or(80.0, |[a, b]| (a + b) / 2.0);
+                step.distance
+                    .zip(self.pace_at(percent))
+                    .map_or(0.0, |(m, pace)| m / 1_000.0 * pace)
+            });
+            let label = match (step.intensity.as_deref(), step.warmup, step.cooldown) {
+                (_, true, _) => "Warmup".into(),
+                (_, _, true) => "Cooldown".into(),
+                (Some(kind), ..) => {
+                    let mut chars = kind.chars();
+                    chars.next().map_or_else(String::new, |c| {
+                        c.to_uppercase().chain(chars).collect::<String>()
+                    })
+                }
+                _ => step.text.clone().unwrap_or_else(|| "Step".into()),
+            };
+            out.push(Step {
+                depth,
+                label,
+                secs,
+                meters: step.duration.is_none().then_some(step.distance).flatten(),
+                pace,
+                zone,
+                reps: None,
+            });
+            profile.push((secs, zone.unwrap_or(0)));
+        }
     }
 
     /// Seconds per km at a percentage of threshold speed.
@@ -276,7 +375,7 @@ struct Target {
 }
 
 #[derive(Deserialize)]
-struct Workout {
+pub(crate) struct Workout {
     #[serde(default)]
     id: serde_json::Value,
     start_date_local: String,
@@ -386,52 +485,6 @@ struct Interval {
     average_speed: Option<f64>,
 }
 
-fn api_key() -> Result<String> {
-    let key = env::var("INTERVALS_API_KEY").context("Set INTERVALS_API_KEY")?;
-    ensure!(
-        !key.is_empty() && !key.contains(['\"', '\\']) && !key.chars().any(char::is_control),
-        "Invalid API key format"
-    );
-    Ok(key)
-}
-
-fn get<T: DeserializeOwned>(key: &str, path: &str) -> Result<T> {
-    let mut child = Command::new("curl")
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "20",
-            "--config",
-            "-",
-        ])
-        .arg(format!("https://intervals.icu/api/v1/{path}"))
-        .env_remove("INTERVALS_API_KEY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Could not start curl")?;
-    let username = "API_KEY";
-    writeln!(
-        child.stdin.take().context("Missing curl stdin")?,
-        "user = \"{}:{}\"",
-        username,
-        key
-    )?;
-    let output = child.wait_with_output()?;
-    let endpoint = path.split('?').next().unwrap_or(path);
-    ensure!(
-        output.status.success(),
-        "Intervals.icu {endpoint}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("Invalid Intervals.icu {endpoint} response"))
-}
-
 impl Report {
     pub fn window(&self, start: usize, len: usize) -> Self {
         fn rebase(index: Option<usize>, start: usize, len: usize) -> Option<usize> {
@@ -453,13 +506,12 @@ impl Report {
         self.weeks[0].start + Days::new(day as u64)
     }
 
-    pub fn load(today: NaiveDate, n: usize) -> Result<Self> {
-        let key = api_key()?;
+    pub fn load(api: &Api, today: NaiveDate, n: usize) -> Result<Self> {
         let mut report = Self::empty(today, n);
         let first = report.weeks[0].start;
         let last = first + Days::new(report.days.len() as u64 - 1);
         let dates = format!("oldest={first}&newest={last}");
-        let athlete: Athlete = get(&key, "athlete/0")?;
+        let athlete: Athlete = api.get("athlete/0")?;
         if let Some(run) = athlete
             .sports
             .into_iter()
@@ -469,7 +521,7 @@ impl Report {
             report.zones.pace = run.pace_zones.unwrap_or(report.zones.pace);
             report.zones.hr = run.hr_zones.unwrap_or_default();
         }
-        let activities: Vec<Workout> = get(&key, &format!("athlete/0/activities?{dates}"))?;
+        let activities: Vec<Workout> = api.get(&format!("athlete/0/activities?{dates}"))?;
         let ids: Vec<_> = activities
             .iter()
             .filter(|w| w.is_run())
@@ -478,16 +530,16 @@ impl Report {
             .collect();
         let mut laps = Vec::new();
         for chunk in ids.chunks(40) {
-            laps.extend(get::<Vec<Intervals>>(
-                &key,
-                &format!("athlete/0/activities/{}?intervals=true", chunk.join(",")),
-            )?);
+            laps.extend(api.get::<Vec<Intervals>>(&format!(
+                "athlete/0/activities/{}?intervals=true",
+                chunk.join(",")
+            ))?);
         }
         report.fill(
             today,
             activities,
-            get(&key, &format!("athlete/0/events?{dates}&category=WORKOUT"))?,
-            get(&key, &format!("athlete/0/wellness?{dates}"))?,
+            api.get(&format!("athlete/0/events?{dates}&category=WORKOUT"))?,
+            api.get(&format!("athlete/0/wellness?{dates}"))?,
             laps,
         )?;
         Ok(report)
@@ -622,7 +674,7 @@ impl Report {
                 self.forecast[i] = Some(condition);
             }
             if event.is_run() {
-                let planned = self.plan_event(event)?;
+                let planned = self.zones.plan_event(event)?;
                 self.events.push(planned);
             }
         }
@@ -644,47 +696,6 @@ impl Report {
         }
         *self = self.drafted(&Changes::new());
         Ok(())
-    }
-
-    fn plan_event(&self, event: &mut Workout) -> Result<PlanEvent> {
-        let mut metrics = Metrics {
-            secs: event.moving_time.unwrap_or_default(),
-            meters: event.distance.unwrap_or_default(),
-            load: event.load,
-            ..Metrics::default()
-        };
-        if let Some(doc) = &event.workout_doc {
-            for zone in doc.zones.iter().flatten() {
-                let n = zone.id.trim_start_matches('Z').parse::<usize>();
-                if let Some(secs) = n
-                    .ok()
-                    .and_then(|n| metrics.zones.get_mut(n.checked_sub(1)?))
-                {
-                    *secs += zone.secs;
-                }
-            }
-            self.steps(&doc.steps, 0, &mut metrics.steps, &mut metrics.profile);
-            if metrics.profile.is_empty() {
-                metrics.profile = (1..).zip(metrics.zones).map(|(z, s)| (s, z)).collect();
-                metrics.profile.retain(|&(secs, _)| secs > 0.0);
-            }
-        }
-        Ok(PlanEvent {
-            key: PlanKey::Sent(event.id.as_i64().unwrap_or_default()),
-            start: NaiveDateTime::parse_from_str(&event.start_date_local, "%Y-%m-%dT%H:%M:%S")
-                .context("Invalid Intervals.icu workout date")?,
-            sport: event.sport.clone().unwrap_or_else(|| "Run".into()),
-            name: event.name.clone().unwrap_or_else(|| "Run".into()),
-            description: event.description.take().unwrap_or_default(),
-            metrics,
-            paired: event.paired_activity_id.is_some(),
-            updated: event.updated.take(),
-            extra: EXTRA
-                .iter()
-                .filter_map(|&k| Some((k.into(), event.rest.remove(k)?)))
-                .filter(|(_, v): &(String, _)| !v.is_null())
-                .collect(),
-        })
     }
 
     pub fn day_index(&self, date: NaiveDate) -> Option<usize> {
@@ -791,69 +802,15 @@ impl Report {
                     fatigue: c.fatigue + fatigue,
                     ..c
                 });
+            if let Some(Some(c)) = out.forecast.get_mut(i) {
+                c.fitness += fitness;
+                c.fatigue += fatigue;
+            }
         }
         for (week, days) in out.weeks.iter_mut().zip(out.days.as_chunks::<7>().0) {
             week.form = days.iter().rev().find_map(|&day| day);
         }
         out
-    }
-
-    fn steps(&self, raw: &[RawStep], depth: u8, out: &mut Vec<Step>, profile: &mut Vec<(f64, u8)>) {
-        for step in raw {
-            if !step.steps.is_empty() {
-                let reps = step.reps.unwrap_or(1).max(1);
-                out.push(Step {
-                    depth,
-                    label: format!("{reps}×"),
-                    secs: 0.0,
-                    meters: None,
-                    pace: None,
-                    zone: None,
-                    reps: Some(reps),
-                });
-                let mut once = Vec::new();
-                self.steps(&step.steps, depth + 1, out, &mut once);
-                for _ in 0..reps {
-                    profile.extend_from_slice(&once);
-                }
-                continue;
-            }
-            let target = step.pace.as_ref();
-            let pace = target
-                .filter(|t| t.units == "%pace")
-                .and_then(|t| Some([t.start.or(t.value)?, t.end.or(t.value)?]));
-            let zone = match target {
-                Some(t) if t.units == "pace_zone" => t.value.or(t.start).map(|z| z as u8),
-                _ => pace.and_then(|[a, b]| self.zones.pace_zone((a + b) / 2.0)),
-            };
-            let secs = step.duration.filter(|&d| d > 0.0).unwrap_or_else(|| {
-                let percent = pace.map_or(80.0, |[a, b]| (a + b) / 2.0);
-                step.distance
-                    .zip(self.zones.pace_at(percent))
-                    .map_or(0.0, |(m, pace)| m / 1_000.0 * pace)
-            });
-            let label = match (step.intensity.as_deref(), step.warmup, step.cooldown) {
-                (_, true, _) => "Warmup".into(),
-                (_, _, true) => "Cooldown".into(),
-                (Some(kind), ..) => {
-                    let mut chars = kind.chars();
-                    chars.next().map_or_else(String::new, |c| {
-                        c.to_uppercase().chain(chars).collect::<String>()
-                    })
-                }
-                _ => step.text.clone().unwrap_or_else(|| "Step".into()),
-            };
-            out.push(Step {
-                depth,
-                label,
-                secs,
-                meters: step.duration.is_none().then_some(step.distance).flatten(),
-                pace,
-                zone,
-                reps: None,
-            });
-            profile.push((secs, zone.unwrap_or(0)));
-        }
     }
 }
 
@@ -892,15 +849,14 @@ impl Stats {
 }
 
 impl Streams {
-    pub fn load(id: &str) -> Result<Self> {
+    pub fn load(api: &Api, id: &str) -> Result<Self> {
         ensure!(
             !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()),
             "Invalid activity id"
         );
-        let raw: Vec<RawStream> = get(
-            &api_key()?,
-            &format!("activity/{id}/streams?types=time,heartrate,velocity_smooth,distance,cadence"),
-        )?;
+        let raw: Vec<RawStream> = api.get(&format!(
+            "activity/{id}/streams?types=time,heartrate,velocity_smooth,distance,cadence"
+        ))?;
         Self::from_raw(raw)
     }
 

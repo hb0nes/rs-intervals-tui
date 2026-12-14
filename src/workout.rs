@@ -45,6 +45,8 @@ pub struct PlanEvent {
     pub paired: bool,
     /// When the server last changed it, to notice edits made elsewhere.
     pub updated: Option<String>,
+    /// The id it was created under here, which the server keeps as `external_id`.
+    pub uid: Option<Uuid>,
     /// Fields that travel with a copy but mean nothing here: colour, tags, indoor.
     pub extra: BTreeMap<String, serde_json::Value>,
 }

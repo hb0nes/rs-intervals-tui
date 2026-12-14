@@ -1,0 +1,223 @@
+//! Panels over the dashboard: the frame they share, and the review before sending.
+
+use std::collections::BTreeMap;
+
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Paragraph, Widget},
+};
+
+use crate::{
+    data::{Report, Totals},
+    days::clock,
+    draft::{Change, Changes, Mark},
+    ui::{ACCENT, EASY, HARD, MUTED, ORANGE, PLAN, TINT, signed},
+    workout::{PlanEvent, PlanKey},
+};
+
+/// One line of a sheet, with a part held to the right edge.
+#[derive(Default)]
+pub struct Row {
+    pub left: Line<'static>,
+    pub right: Line<'static>,
+}
+
+impl Row {
+    pub fn new(left: impl Into<Line<'static>>) -> Self {
+        Self {
+            left: left.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn right(self, right: impl Into<Line<'static>>) -> Self {
+        Self {
+            right: right.into(),
+            ..self
+        }
+    }
+}
+
+/// Draws a sheet in the middle of `area`, as tall as its rows allow, scrolled so that row `at`
+/// shows. That row is lit when `cursor` is set.
+pub fn draw(
+    buf: &mut Buffer,
+    area: Rect,
+    (title, keys): (&str, &str),
+    rows: &[Row],
+    at: usize,
+    cursor: bool,
+) {
+    let width = area.width.saturating_sub(2).min(78);
+    let height = (rows.len() as u16 + 2).min(area.height);
+    let frame = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let visible = usize::from(height.saturating_sub(2));
+    let top = (at + 1).saturating_sub(visible);
+    let accent = Style::new().fg(ACCENT).bold();
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(accent)
+        .title(Line::styled(format!(" {title} "), accent))
+        .title_bottom(Line::styled(format!(" {keys} "), MUTED));
+    if rows.len() > visible {
+        let place = format!(" {}/{} ", at + 1, rows.len());
+        block = block.title(Line::styled(place, MUTED).right_aligned());
+    }
+    Clear.render(frame, buf);
+    let inner = block.inner(frame);
+    block.render(frame, buf);
+    for (i, row) in rows.iter().enumerate().skip(top).take(visible) {
+        let line = Rect::new(inner.x, inner.y + (i - top) as u16, inner.width, 1);
+        let right = row.right.width() as u16;
+        let left = Rect {
+            x: line.x + 1,
+            width: line.width.saturating_sub(right + 2 + u16::from(right > 0)),
+            ..line
+        };
+        Paragraph::new(row.left.clone()).render(left, buf);
+        let right = Rect {
+            width: line.width.saturating_sub(1),
+            ..line
+        };
+        Paragraph::new(row.right.clone().right_aligned()).render(right, buf);
+        if cursor && i == at {
+            buf.set_style(line, Style::new().bg(TINT));
+        }
+    }
+}
+
+/// A line of text in a sheet, coloured as a warning.
+pub fn warning(text: impl Into<String>, color: Color) -> Row {
+    Row::new(Line::styled(text.into(), Style::new().fg(color).bold()))
+}
+
+/// The server's version of workouts that changed there too; `None` when one is gone.
+pub type Conflicts = BTreeMap<PlanKey, Option<PlanEvent>>;
+
+/// The draft as a list of changes by day, with what it does to each week below.
+pub fn review(
+    base: &Report,
+    report: &Report,
+    changes: &Changes,
+    conflicts: &Conflicts,
+) -> Vec<(Option<PlanKey>, Row)> {
+    let mut list: Vec<(&PlanKey, &Change)> = changes.iter().collect();
+    list.sort_by_key(|(key, c)| {
+        let first = c.base.as_ref().or(c.now.as_ref()).map(|e| e.start);
+        (first, **key)
+    });
+    let mut rows: Vec<_> = list
+        .into_iter()
+        .map(|(key, change)| {
+            let conflict = conflicts.get(key).map(Option::as_ref);
+            (Some(*key), change_row(change, conflict))
+        })
+        .collect();
+    rows.push((None, Row::default()));
+    rows.extend(effects(base, report).into_iter().map(|row| (None, row)));
+    rows
+}
+
+/// Load and easy/hard of every changed week, and Form at the end of the last.
+pub fn effects(base: &Report, report: &Report) -> Vec<Row> {
+    let muted = |text: &str| Span::styled(text.to_string(), MUTED);
+    let share = |t: &Totals| {
+        t.easy_share().map_or("–".into(), |easy| {
+            format!("{:.0}/{:.0}", easy.round(), 100.0 - easy.round())
+        })
+    };
+    let mut rows = Vec::new();
+    let mut form = None;
+    for (i, (old, new)) in base.weeks.iter().zip(&report.weeks).enumerate() {
+        if !new.drafted {
+            continue;
+        }
+        rows.push(Row::new(vec![
+            Span::raw(format!("{}  ", new.start.format("%m-%d"))),
+            muted("load "),
+            Span::raw(format!("{:.0} → {:.0}   ", old.plan.load, new.plan.load)),
+            muted("easy/hard "),
+            Span::raw(format!("{} → {}", share(&old.plan), share(&new.plan))),
+        ]));
+        let last = |r: &Report| {
+            (7 * i..7 * i + 7)
+                .rev()
+                .find_map(|d| r.days[d].map(|c| (d, c)))
+        };
+        if let Some((day, after)) = last(report) {
+            let before = last(base).map_or("–".into(), |(_, c)| signed(c.form()));
+            form = Some(Row::new(vec![
+                Span::raw(format!("{}  ", report.date(day).format("%m-%d"))),
+                muted("Form "),
+                Span::raw(format!("{before} → {}", signed(after.form()))),
+            ]));
+        }
+    }
+    rows.extend(form);
+    rows
+}
+
+fn change_row(change: &Change, conflict: Option<Option<&PlanEvent>>) -> Row {
+    let day = |e: &PlanEvent| e.start.format("%a %m-%d").to_string();
+    let size = |e: &PlanEvent| {
+        let load = e.metrics.load.map_or("L?".into(), |l| format!("L{l:.0}"));
+        (clock(e.metrics.secs), load)
+    };
+    let (symbol, color) = match change.mark() {
+        Mark::New => ("+", EASY),
+        Mark::Changed | Mark::None => ("~", ACCENT),
+        Mark::Moved => ("↷", PLAN),
+        Mark::Deleted => ("-", HARD),
+    };
+    let mut left = vec![Span::styled(
+        format!("{symbol} "),
+        Style::new().fg(color).bold(),
+    )];
+    let right = match (&change.base, &change.now) {
+        (Some(base), Some(now)) => {
+            let mut text = day(base);
+            if base.day() != now.day() {
+                text += &format!(" → {}", day(now));
+            }
+            text += &format!("  {}", base.name);
+            if base.name != now.name {
+                text += &format!(" → {}", now.name);
+            }
+            left.push(Span::raw(text));
+            let ((t0, l0), (t1, l1)) = (size(base), size(now));
+            let mut parts = Vec::new();
+            for (a, b) in [(t0, t1), (l0, l1)] {
+                if a != b {
+                    parts.push(format!("{a} → {b}"));
+                }
+            }
+            if parts.is_empty() && base.description != now.description {
+                parts.push("text changed".into());
+            }
+            parts.join(" · ")
+        }
+        (Some(e), None) | (None, Some(e)) => {
+            left.push(Span::raw(format!("{}  {}", day(e), e.name)));
+            let (time, load) = size(e);
+            format!("{time} · {load}")
+        }
+        (None, None) => String::new(),
+    };
+    let Some(theirs) = conflict else {
+        return Row::new(left).right(right);
+    };
+    left[0] = Span::styled("! ", Style::new().fg(HARD).bold());
+    let there = match theirs {
+        Some(e) => format!("there: {} {} {}", day(e), e.name, size(e).0),
+        None => "deleted there".into(),
+    };
+    Row::new(left).right(Line::styled(there, ORANGE))
+}

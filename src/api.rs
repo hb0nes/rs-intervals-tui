@@ -1,0 +1,479 @@
+//! All traffic with Intervals.icu, and the only place that reads the API key.
+
+use std::{collections::BTreeMap, env, time::Duration};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use ureq::http::{Request, StatusCode};
+
+use crate::{
+    data::{Workout, Zones},
+    draft::{Change, Changes},
+    workout::{PlanEvent, PlanKey},
+};
+
+const SERVER: &str = "https://intervals.icu";
+/// A season of streams stays far below this; it only stops a runaway response.
+const LIMIT: u64 = 200 << 20;
+
+pub struct Api {
+    server: String,
+    authorization: String,
+    agent: ureq::Agent,
+}
+
+/// What came of sending a draft: the changes the server took, with its version as `now`, and
+/// the error that stopped the rest.
+pub struct Outcome {
+    pub sent: Vec<(PlanKey, Change)>,
+    pub error: Option<String>,
+}
+
+impl Api {
+    pub fn from_env() -> Result<Self> {
+        let key = env::var("INTERVALS_API_KEY").context("Set INTERVALS_API_KEY")?;
+        ensure!(
+            !key.is_empty() && !key.chars().any(char::is_control),
+            "Invalid API key format"
+        );
+        Ok(Self::new(SERVER, &key))
+    }
+
+    fn new(server: &str, key: &str) -> Self {
+        // No redirects: the key goes to the server named here and nowhere else.
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .https_only(server == SERVER)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent("intervals-weeks")
+            .build()
+            .into();
+        Self {
+            server: server.into(),
+            authorization: format!("Basic {}", BASE64_STANDARD.encode(format!("API_KEY:{key}"))),
+            agent,
+        }
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}/api/v1/{path}", self.server))
+            .header("Authorization", &self.authorization);
+        let response = match body {
+            Some(body) => self.agent.run(
+                request
+                    .header("Content-Type", "application/json")
+                    .body(serde_json::to_vec(body)?)?,
+            ),
+            None => self.agent.run(request.body(())?),
+        };
+        let mut response =
+            response.map_err(|err| anyhow!("Couldn't reach Intervals.icu: {err}"))?;
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(LIMIT)
+            .read_to_vec()
+            .map_err(|err| anyhow!("Couldn't reach Intervals.icu: {err}"))?;
+        Ok((response.status(), body))
+    }
+
+    fn json<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T> {
+        let (status, body) = self.call(method, path, body)?;
+        let endpoint = path.split('?').next().unwrap_or(path);
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            bail!("Intervals.icu rejected the API key");
+        }
+        if !status.is_success() {
+            let reason = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| Some(v.get("error")?.as_str()?.to_string()));
+            bail!(
+                "Intervals.icu {endpoint}: {}",
+                reason.unwrap_or_else(|| status.to_string())
+            );
+        }
+        serde_json::from_slice(&body)
+            .with_context(|| format!("Invalid Intervals.icu {endpoint} response"))
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.json("GET", path, None)
+    }
+
+    /// The server's version of every workout that changed there since the draft was made;
+    /// `None` when it is gone.
+    pub fn conflicts(
+        &self,
+        changes: &Changes,
+        zones: &Zones,
+    ) -> Result<BTreeMap<PlanKey, Option<PlanEvent>>> {
+        let bases: Vec<&PlanEvent> = changes.values().filter_map(|c| c.base.as_ref()).collect();
+        let days = || bases.iter().map(|b| b.day());
+        let (Some(first), Some(last)) = (days().min(), days().max()) else {
+            return Ok(BTreeMap::new());
+        };
+        let events: Vec<Workout> = self.get(&format!(
+            "athlete/0/events?oldest={first}&newest={last}&category=WORKOUT"
+        ))?;
+        let mut there = BTreeMap::new();
+        for mut event in events {
+            let event = zones.plan_event(&mut event)?;
+            there.insert(event.key, event);
+        }
+        let mut out = BTreeMap::new();
+        for base in bases {
+            let theirs = match there.remove(&base.key) {
+                Some(event) => Some(event),
+                None => self.event(base.key, zones)?,
+            };
+            let same = theirs
+                .as_ref()
+                .is_some_and(|t| t.updated == base.updated && t.paired == base.paired);
+            // Deleted here and gone there is no conflict: sending it deletes nothing.
+            let gone = theirs.is_none() && changes[&base.key].now.is_none();
+            if !same && !gone {
+                out.insert(base.key, theirs);
+            }
+        }
+        Ok(out)
+    }
+
+    fn event(&self, key: PlanKey, zones: &Zones) -> Result<Option<PlanEvent>> {
+        let PlanKey::Sent(id) = key else {
+            return Ok(None);
+        };
+        let path = format!("athlete/0/events/{id}");
+        let (status, _) = self.call("GET", &path, None)?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        zones.plan_event(&mut self.get(&path)?).map(Some)
+    }
+
+    /// Creates, then updates, then deletes, so a failure never loses a workout whose
+    /// replacement is not there yet. Reports how many are done as it goes.
+    pub fn send(
+        &self,
+        changes: &Changes,
+        zones: &Zones,
+        mut progress: impl FnMut(usize),
+    ) -> Outcome {
+        let mut sent = Vec::new();
+        let result = (|| -> Result<()> {
+            let new: Vec<_> = changes
+                .iter()
+                .filter_map(|(key, c)| Some((key, c, c.now.as_ref()?)))
+                .filter(|(_, c, _)| c.base.is_none())
+                .collect();
+            if !new.is_empty() {
+                let body = new.iter().map(|(key, _, now)| create(key, now)).collect();
+                // The id made here goes along, so sending again after a lost answer
+                // updates the workout instead of adding a second one.
+                let events: Vec<Workout> =
+                    self.json("POST", "athlete/0/events/bulk?upsert=true", Some(&body))?;
+                for mut event in events {
+                    let now = zones.plan_event(&mut event)?;
+                    let key = now.uid.map(PlanKey::New);
+                    let (key, change, _) = new
+                        .iter()
+                        .find(|(k, ..)| Some(**k) == key)
+                        .context("Intervals.icu created a workout under another id")?;
+                    let base = change.base.clone();
+                    sent.push((
+                        **key,
+                        Change {
+                            base,
+                            now: Some(now),
+                        },
+                    ));
+                }
+                progress(sent.len());
+            }
+            for (key, change) in changes {
+                if let (PlanKey::Sent(id), Some(base), Some(now)) = (key, &change.base, &change.now)
+                {
+                    let body = update(base, now);
+                    let mut event: Workout =
+                        self.json("PUT", &format!("athlete/0/events/{id}"), Some(&body))?;
+                    let now = Some(zones.plan_event(&mut event)?);
+                    sent.push((
+                        *key,
+                        Change {
+                            base: Some(base.clone()),
+                            now,
+                        },
+                    ));
+                    progress(sent.len());
+                }
+            }
+            let gone: Vec<_> = changes.iter().filter(|(_, c)| c.now.is_none()).collect();
+            if !gone.is_empty() {
+                let ids = gone.iter().filter_map(|(key, _)| match key {
+                    PlanKey::Sent(id) => Some(json!({"id": id})),
+                    PlanKey::New(_) => None,
+                });
+                let _: Value =
+                    self.json("PUT", "athlete/0/events/bulk-delete", Some(&ids.collect()))?;
+                sent.extend(gone.into_iter().map(|(key, c)| (*key, c.clone())));
+                progress(sent.len());
+            }
+            Ok(())
+        })();
+        Outcome {
+            sent,
+            error: result.err().map(|err| format!("{err:#}")),
+        }
+    }
+}
+
+fn time(event: &PlanEvent) -> String {
+    event.start.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+fn create(key: &PlanKey, event: &PlanEvent) -> Value {
+    let mut body = json!({
+        "category": "WORKOUT",
+        "type": event.sport,
+        "name": event.name,
+        "description": event.description,
+        "start_date_local": time(event),
+    });
+    if let PlanKey::New(id) = key {
+        body["external_id"] = json!(id);
+    }
+    // Without steps the server has nothing to work these out from.
+    let m = &event.metrics;
+    if m.steps.is_empty() {
+        for (field, value) in [
+            ("moving_time", m.secs),
+            ("distance", m.meters),
+            ("icu_training_load", m.load.unwrap_or_default()),
+        ] {
+            if value > 0.0 {
+                body[field] = json!(value.round() as i64);
+            }
+        }
+    }
+    for (field, value) in &event.extra {
+        body[field] = value.clone();
+    }
+    body
+}
+
+/// Only the fields that differ.
+fn update(base: &PlanEvent, now: &PlanEvent) -> Value {
+    let mut body = json!({});
+    if base.start != now.start {
+        body["start_date_local"] = json!(time(now));
+    }
+    for (field, a, b) in [
+        ("type", &base.sport, &now.sport),
+        ("name", &base.name, &now.name),
+        ("description", &base.description, &now.description),
+    ] {
+        if a != b {
+            body[field] = json!(b);
+        }
+    }
+    for field in base.extra.keys().chain(now.extra.keys()) {
+        let value = now.extra.get(field);
+        if base.extra.get(field) != value {
+            body[field] = value.cloned().unwrap_or(Value::Null);
+        }
+    }
+    body
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::draft::tests::event;
+
+    type Log = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// A server that answers with `reply(request line, body)` and keeps what it was asked.
+    fn stub(reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> (Api, Log) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let log = Log::default();
+        let seen = log.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut length) = (String::new(), 0);
+                reader.read_line(&mut first).unwrap();
+                let request = first
+                    .rsplit_once(' ')
+                    .unwrap()
+                    .0
+                    .replace("/api/v1/athlete/0/", "");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim().to_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.strip_prefix("content-length: ") {
+                        length = n.parse().unwrap();
+                    }
+                    if let Some(auth) = line.strip_prefix("authorization: ") {
+                        assert_eq!(auth, "basic qvbjx0tfwtpr", "API_KEY:k in base64");
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let (status, answer) = reply(&request, &body);
+                seen.lock().unwrap().push((request, body));
+                let answer = answer.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+        });
+        (Api::new(&address, "k"), log)
+    }
+
+    fn raw(id: i64, day: u32, name: &str, updated: &str) -> Value {
+        json!({"id": id, "type": "Run", "name": name, "updated": updated,
+            "start_date_local": format!("2026-12-{day:02}T00:00:00")})
+    }
+
+    fn changes() -> (Changes, Uuid) {
+        let id = Uuid::new_v4();
+        let base = |id, day, name| PlanEvent {
+            updated: Some("a".into()),
+            ..event(id, day, name)
+        };
+        let change = |base: Option<PlanEvent>, now| Change { base, now };
+        let changes = BTreeMap::from([
+            (PlanKey::Sent(1), change(Some(base(1, 4, "Easy")), None)),
+            (
+                PlanKey::Sent(2),
+                change(Some(base(2, 5, "Sub-T")), Some(base(2, 6, "Sub-T"))),
+            ),
+            (PlanKey::New(id), change(None, Some(event(0, 7, "Copy")))),
+        ]);
+        (changes, id)
+    }
+
+    #[test]
+    fn sends_creates_then_updates_then_deletes() {
+        let (changes, id) = changes();
+        let (api, log) = stub(move |request, _| match request {
+            r if r.starts_with("POST") => {
+                let mut made = raw(9, 7, "Copy", "b");
+                made["external_id"] = json!(id);
+                (200, json!([made]))
+            }
+            "PUT events/2" => (200, raw(2, 6, "Sub-T", "b")),
+            _ => (200, json!({"eventsDeleted": 1})),
+        });
+        let mut steps = Vec::new();
+        let outcome = api.send(&changes, &Zones::default(), |n| steps.push(n));
+        assert_eq!((outcome.error, steps), (None, vec![1, 2, 3]));
+        assert_eq!(
+            outcome.sent[0].1.now.as_ref().unwrap().key,
+            PlanKey::Sent(9)
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log[0].0, "POST events/bulk?upsert=true");
+        assert_eq!(log[0].1[0]["external_id"], json!(id));
+        assert_eq!(
+            log[1],
+            (
+                "PUT events/2".into(),
+                json!({"start_date_local": "2026-12-06T00:00:00"})
+            ),
+            "a move sends the date alone"
+        );
+        assert_eq!(
+            log[2],
+            ("PUT events/bulk-delete".into(), json!([{"id": 1}]))
+        );
+    }
+
+    #[test]
+    fn a_failure_keeps_what_was_sent_and_says_why() {
+        let (changes, id) = changes();
+        let (api, _) = stub(move |request, _| match request {
+            r if r.starts_with("POST") => {
+                let mut made = raw(9, 7, "Copy", "b");
+                made["external_id"] = json!(id);
+                (200, json!([made]))
+            }
+            _ => (422, json!({"status": 422, "error": "Event is locked"})),
+        });
+        let outcome = api.send(&changes, &Zones::default(), |_| ());
+        assert_eq!(outcome.sent.len(), 1);
+        assert_eq!(
+            outcome.error.unwrap(),
+            "Intervals.icu athlete/0/events/2: Event is locked"
+        );
+        let (api, _) = stub(|_, _| (401, json!({"error": "Unauthorized"})));
+        let err = api.get::<Value>("athlete/0").unwrap_err();
+        assert_eq!(err.to_string(), "Intervals.icu rejected the API key");
+        let err = Api::new("http://127.0.0.1:1", "k").get::<Value>("athlete/0");
+        let err = err.unwrap_err().to_string();
+        assert!(err.starts_with("Couldn't reach Intervals.icu"), "{err}");
+    }
+
+    #[test]
+    fn finds_what_changed_on_the_website_meanwhile() {
+        let (changes, _) = changes();
+        let (api, log) = stub(|request, _| match request {
+            r if r.starts_with("GET events?") => (200, json!([raw(1, 4, "Easy", "a")])),
+            _ => (200, raw(2, 20, "Sub-T 4x6m", "b")),
+        });
+        let found = api.conflicts(&changes, &Zones::default()).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), [&PlanKey::Sent(2)]);
+        assert_eq!(
+            found[&PlanKey::Sent(2)].as_ref().unwrap().name,
+            "Sub-T 4x6m"
+        );
+        assert_eq!(
+            log.lock().unwrap()[0].0,
+            "GET events?oldest=2026-12-04&newest=2026-12-05&category=WORKOUT"
+        );
+        let (api, _) = stub(|request, _| match request {
+            r if r.starts_with("GET events?") => (200, json!([])),
+            _ => (404, json!({"error": "Event not found"})),
+        });
+        let found = api.conflicts(&changes, &Zones::default()).unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "both gone, but one was to be deleted anyway"
+        );
+        assert!(found[&PlanKey::Sent(2)].is_none());
+    }
+}

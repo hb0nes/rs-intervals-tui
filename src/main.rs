@@ -1,3 +1,4 @@
+mod api;
 mod daily;
 mod data;
 mod days;
@@ -5,7 +6,10 @@ mod detail;
 mod draft;
 mod graph;
 mod interactive;
+mod journal;
+mod planner;
 mod settings;
+mod sheet;
 mod theme;
 mod ui;
 mod workout;
@@ -24,7 +28,8 @@ fn main() -> Result<()> {
         Some("fetch") => {
             let weeks: usize = args.next().context("Missing week count")?.parse()?;
             ensure!(weeks <= 12, "Weeks must be an integer from 0 to 12");
-            let report = data::Report::load(Local::now().date_naive(), weeks)?;
+            let report =
+                data::Report::load(&api::Api::from_env()?, Local::now().date_naive(), weeks)?;
             serde_json::to_writer(io::stdout().lock(), &report)?;
         }
         Some("display") => {
@@ -38,7 +43,7 @@ fn main() -> Result<()> {
                 "Invalid report date range"
             );
             if io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb") {
-                interactive::run(report, color)?;
+                interactive::run(report, api::Api::from_env()?, color)?;
             } else if let Err(err) = ui::print(
                 &report,
                 width.clamp(30, 240),

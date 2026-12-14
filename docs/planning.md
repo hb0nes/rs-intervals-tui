@@ -211,7 +211,7 @@ workout stays visible at its place until sent, and the cursor can rest on it.
 | Paste outside the loaded weeks | `Past the loaded weeks · start with a higher week count` |
 | Quit with a draft | `3 unsent changes · w send · d discard · Esc stay` |
 | Sending | `Sending 2 of 3…` |
-| Sent | `Sent 3 changes · :revert undoes them` |
+| Sent, which also clears undo: the server has it now | `Sent 3 changes · :revert undoes them` |
 | Failed part way | `Sent 2 of 3 · <reason> · the rest is still in your draft · :w retries` |
 | Offline or rejected key | `Couldn't reach Intervals.icu` / `Intervals.icu rejected the API key` |
 | Changed on the website | `Changed on Intervals.icu too · o keep yours · t take theirs` |
@@ -224,8 +224,9 @@ workout stays visible at its place until sent, and the cursor can rest on it.
 2. A workout whose `updated` differs from when the draft was made, or that is gone, is a conflict. It
    is marked in the review, and `Enter` waits until each one has `o` or `t`.
 3. Create, then update, then delete, so a failure never loses a workout that has no replacement yet.
-   - Create: `POST /events/bulk?upsertOnUid=true`, with the draft's uuid as `uid`. A retry after a
-     lost response then updates instead of duplicating.
+   - Create: `POST /events/bulk?upsert=true`, with the draft's uuid as `external_id`. A retry after a
+     lost response then updates instead of duplicating. `uid` with `upsertOnUid` does not do this:
+     the server replaces the uid it is given, and the retry made a second workout.
    - Update and move: `PUT /events/{id}` with only the changed fields.
    - Delete: `PUT /events/bulk-delete`.
 4. Each success leaves the draft at once. Whatever fails stays in it.
@@ -326,7 +327,7 @@ Intervals.icu plans.
 |---|---|---|
 | 0 | Every workout visible and reachable | done |
 | 1 | Draft and delete | done |
-| 2 | Sending | not started |
+| 2 | Sending | done |
 | 3 | Select, yank, paste, move | not started |
 | 4 | Workout text and `E` | not started |
 | 5 | Step editor and new workouts | not started |
@@ -345,8 +346,8 @@ counts both, and `L` on a Tuesday lands on the next Tuesday.
 `u` restores the exact earlier screen; `q` prompts.
 
 **2. Sending.** `api.rs` on `ureq` for every request, the review sheet, `:w`, `W`, `:wq`, `:q!`, conflicts,
-journal, `:revert`, and `w` in the quit prompt. Remove curl from the README. Confirm on the scratch week
-that `upsertOnUid` does not duplicate and that a `PUT` of `start_date_local` alone moves a workout.
+journal, `:revert`, and `w` in the quit prompt. Remove curl from the README. Confirmed on the
+scratch week: `upsert` does not duplicate, and a `PUT` of `start_date_local` alone moves a workout.
 *Done when:* a deleted scratch workout is gone from the website, `:revert` then `:w` brings it back, and an
 edit made on the website in between is reported instead of overwritten.
 

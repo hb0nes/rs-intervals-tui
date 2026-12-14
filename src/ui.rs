@@ -86,6 +86,11 @@ pub(crate) fn form_zone(value: f64) -> (&'static str, Color) {
     }
 }
 
+/// A whole number with its sign; a hair below zero is +0.
+pub(crate) fn signed(value: f64) -> String {
+    format!("{:+.0}", value.round() + 0.0)
+}
+
 fn split(total: &Totals) -> Span<'static> {
     total.easy_share().map_or(Span::raw("–"), |easy| {
         let rounded = easy.round() as u8;
@@ -123,7 +128,7 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
             let projected = if c.projected { "~" } else { "" };
             (
                 format!("{projected}{:.0}/{:.0}", c.fitness, c.fatigue),
-                Span::styled(format!("{projected}{:+.0} {name}", c.form()), color),
+                Span::styled(format!("{projected}{} {name}", signed(c.form())), color),
             )
         });
         let selected = day.is_some_and(|d| d / 7 == i);

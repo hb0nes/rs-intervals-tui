@@ -1,4 +1,10 @@
-use std::{collections::HashMap, io, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 use chrono::Local;
 
@@ -13,25 +19,28 @@ use ratatui::{
 };
 
 use crate::{
-    data::{Planned, Report, Streams},
+    api::Api,
+    data::{Report, Streams},
     days::Pick,
     detail::{self, Cursor, Load},
-    draft::{At, Draft, Edit, Mark},
+    draft::{Change, Draft},
+    journal,
+    planner::{Job, Mode, Sent},
     settings::Settings,
-    ui::{self, ACCENT, DAYS, ORANGE, PANEL_NAMES},
-    workout::PlanKey,
+    sheet::Conflicts,
+    ui::{self, ACCENT, DAYS, PANEL_NAMES},
 };
 
 /// What the next dashboard draw scrolls into view.
 #[derive(Clone, Copy, PartialEq)]
-enum Reveal {
+pub enum Reveal {
     Panel,
     Week,
 }
 
 /// Refetching the whole report in the background.
 #[derive(Default, PartialEq)]
-enum Refresh {
+pub enum Refresh {
     #[default]
     Idle,
     Requested,
@@ -39,28 +48,29 @@ enum Refresh {
     Failed(String),
 }
 
-struct View {
-    focus: usize,
-    day: usize,
+pub struct View {
+    pub focus: usize,
+    pub day: usize,
     /// Which of the day's `pairs` the cursor is on.
-    pair: usize,
+    pub pair: usize,
     dashboard_top: u16,
     height: u16,
-    reveal: Option<Reveal>,
+    pub reveal: Option<Reveal>,
     settings: Settings,
     zoom: Option<Zoom>,
     detail: Option<Detail>,
     /// Cards per row in the Days panel, from the last draw.
     columns: usize,
-    refresh: Refresh,
+    pub refresh: Refresh,
     /// The plan as on Intervals.icu, and as the draft leaves it.
-    base: Report,
-    report: Report,
-    draft: Draft,
+    pub base: Report,
+    pub report: Report,
+    pub draft: Draft,
     /// Shown in place of the keys until the next one is pressed.
-    notice: Option<String>,
-    /// Quitting waits for an answer about unsent changes.
-    asking: bool,
+    pub notice: Option<String>,
+    pub mode: Mode,
+    /// Waiting for the event loop to start it.
+    pub job: Option<Job>,
 }
 
 struct Zoom {
@@ -95,15 +105,16 @@ impl View {
             report,
             draft: Draft::default(),
             notice: None,
-            asking: false,
+            mode: Mode::Normal,
+            job: None,
         }
     }
 
     /// Handles a key; false ends the program.
     fn press(&mut self, key: KeyEvent) -> bool {
         self.notice = None;
-        if self.asking {
-            return self.answer(key);
+        if !matches!(self.mode, Mode::Normal) {
+            return self.press_mode(key);
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -163,6 +174,10 @@ impl View {
             }
             KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.navigate(c),
             KeyCode::Char('u') if self.zoom.is_none() => self.travel(true),
+            KeyCode::Char(':') if self.zoom.is_none() => {
+                self.mode = Mode::Command(Default::default());
+            }
+            KeyCode::Char('W') if self.zoom.is_none() => self.review(false),
             KeyCode::Char('d') if self.focus <= DAYS && self.zoom.is_none() => self.delete(),
             KeyCode::Enter if self.focus == 0 && self.zoom.is_none() => {
                 self.focus = DAYS;
@@ -266,106 +281,12 @@ impl View {
         self.detail.is_none() && self.zoom.is_none()
     }
 
-    /// Ends the program, unless unsent changes need a decision first.
-    fn quit(&mut self) -> bool {
-        self.asking = !self.draft.changes.is_empty();
-        self.asking
-    }
-
-    fn answer(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Char('d') => return false,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
-            KeyCode::Esc => self.asking = false,
-            _ => {}
-        }
-        true
-    }
-
-    /// The planned workouts an operation works on: the one under the cursor, or on the overview
-    /// the whole week. Finished ones are only counted.
-    fn targets(&self) -> (Vec<PlanKey>, usize) {
-        let days = if self.focus == DAYS {
-            self.day..self.day + 1
-        } else {
-            let monday = self.day / 7 * 7;
-            monday..monday + 7
-        };
-        let mut plans: Vec<&Planned> = Vec::new();
-        for day in &self.report.calendar[days] {
-            let pair = day.pairs().get(self.pair).and_then(|p| p.1);
-            plans.extend(
-                (day.plans.iter().enumerate())
-                    .filter(|&(i, p)| {
-                        p.mark != Mark::Deleted && (self.focus != DAYS || pair == Some(i))
-                    })
-                    .map(|(_, p)| p),
-            );
-        }
-        let (locked, open): (Vec<&Planned>, _) = plans.into_iter().partition(|p| p.locked);
-        (open.iter().map(|p| p.key).collect(), locked.len())
-    }
-
-    fn delete(&mut self) {
-        let (keys, locked) = self.targets();
-        self.edit(keys.iter().map(|&key| (key, None)).collect());
-        self.notice = match (keys.len(), locked) {
-            (0, 0) => Some("No planned workout here".into()),
-            (0, 1) if self.focus == DAYS => Some("Already run, so it's locked".into()),
-            (_, 0) => None,
-            (_, n) => Some(format!(
-                "{n} already run, left as {}",
-                if n == 1 { "it is" } else { "they are" }
-            )),
-        };
-    }
-
-    /// One undo step. Returns whether the draft changed.
-    fn edit(&mut self, edits: Vec<Edit>) -> bool {
-        let at = At {
-            date: self.report.date(self.day),
-            pair: self.pair,
-        };
-        let changed = self.draft.apply(at, &self.base.events, edits);
-        if changed {
-            self.redraft();
-        }
-        changed
-    }
-
-    fn redraft(&mut self) {
-        self.report = self.base.drafted(&self.draft.changes);
-        self.clamp();
-    }
-
-    /// Undoes or redoes a step and goes to where it was made.
-    fn travel(&mut self, undo: bool) {
-        let at = if undo {
-            self.draft.undo()
-        } else {
-            self.draft.redo()
-        };
-        let Some(at) = at else {
-            self.notice = Some(format!("Nothing to {}", if undo { "undo" } else { "redo" }));
-            return;
-        };
-        if let Some(day) = self.report.day_index(at.date) {
-            (self.day, self.pair) = (day, at.pair);
-        }
-        self.redraft();
-        self.reveal = Some(if self.focus == 0 {
-            Reveal::Week
-        } else {
-            Reveal::Panel
-        });
-    }
-
     fn last_pair(&self, day: usize) -> usize {
         self.report.calendar[day].pairs().len().saturating_sub(1)
     }
 
     /// Keeps the cursor on a workout the day still has.
-    fn clamp(&mut self) {
+    pub fn clamp(&mut self) {
         self.pair = self.pair.min(self.last_pair(self.day));
         let last = self.detail.as_ref().map(|d| self.last_pair(d.day));
         if let (Some(detail), Some(last)) = (&mut self.detail, last) {
@@ -373,7 +294,7 @@ impl View {
         }
     }
 
-    fn go(&mut self, day: usize) {
+    pub fn go(&mut self, day: usize) {
         (self.day, self.pair) = (day, 0);
     }
 
@@ -506,59 +427,16 @@ impl View {
             .collect()
     }
 
-    /// The lines under the page: the draft while there is one, then a question, a notice, or
-    /// where the user is and the keys that work there.
+    /// The lines under the page: the draft and what it asks, or where the user is and the keys
+    /// that work there.
     fn footer(&self) -> Vec<Line<'static>> {
-        let changes = self.draft.changes.len();
-        let bold = |text: String, color| Span::styled(text, Style::new().fg(color).bold());
-        let mut lines = Vec::new();
-        if self.asking {
-            lines.push(Line::from(vec![
-                bold(format!(" {} ", count(changes, "unsent change")), ORANGE),
-                Span::raw(" d discard · Esc stay"),
-            ]));
-            return lines;
-        }
-        if changes > 0 {
-            lines.push(Line::from(vec![
-                bold(" DRAFT ".into(), ORANGE),
-                Span::raw(format!(
-                    " {}{} · u undo",
-                    count(changes, "change"),
-                    self.effect()
-                )),
-            ]));
-        }
-        if let Some(notice) = &self.notice {
-            lines.push(Line::from(bold(format!(" {notice}"), ORANGE)));
-        } else {
+        let (mut lines, idle) = self.plan_footer();
+        if idle {
             let (label, help) = self.keys();
-            lines.push(Line::from(vec![bold(label, ACCENT), Span::raw(help)]));
+            let label = Span::styled(label, Style::new().fg(ACCENT).bold());
+            lines.push(Line::from(vec![label, Span::raw(help)]));
         }
         lines
-    }
-
-    /// What the draft does to the week under the cursor.
-    fn effect(&self) -> String {
-        let week = self.day / 7;
-        let (old, new) = (&self.base.weeks[week], &self.report.weeks[week]);
-        let mut out = String::new();
-        let (a, b) = (old.plan.load.round(), new.plan.load.round());
-        if a != b {
-            out += &format!(" · load {a:.0} → {b:.0}");
-        }
-        let form = |report: &Report| {
-            let days = 7 * week..7 * week + 7;
-            let last = days.rev().find(|&d| report.days[d].is_some())?;
-            Some((last, report.days[last]?.form().round()))
-        };
-        if let (Some((_, a)), Some((day, b))) = (form(&self.base), form(&self.report))
-            && a != b
-        {
-            let day = self.report.date(day).format("%a");
-            out += &format!(" · Form {day} {a:+.0} → {b:+.0}");
-        }
-        out
     }
 
     fn keys(&self) -> (String, String) {
@@ -596,7 +474,7 @@ impl View {
             (format!(" › {} ", PANEL_NAMES[self.focus]), keys)
         };
         let dashboard = if self.detail.is_none() && self.zoom.is_none() {
-            " · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
+            " · : command · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
         } else {
             ""
         };
@@ -706,6 +584,8 @@ impl View {
             Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
             Rect::new(0, height, width, footer),
         );
+        let page = Rect::new(0, 0, width, height);
+        self.draw_mode(frame.buffer_mut(), page);
         self.settings.theme.apply(frame.buffer_mut());
         if !color {
             for cell in &mut frame.buffer_mut().content {
@@ -715,11 +595,6 @@ impl View {
             }
         }
     }
-}
-
-/// "1 change", "2 changes".
-fn count(n: usize, noun: &str) -> String {
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Lines `text` takes once wrapped at spaces, as `Wrap` does it.
@@ -737,48 +612,100 @@ fn wrapped(text: &str, width: u16) -> u16 {
     lines
 }
 
-pub fn run(report: Report, color: bool) -> io::Result<()> {
+/// What background threads report back.
+enum Message {
+    Refreshed(Result<Report, String>),
+    Streams(String, Result<Streams, String>),
+    Checked(Result<Conflicts, String>),
+    Progress(usize),
+    Sent(Sent),
+}
+
+/// Starts the work the view asked for.
+fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
+    if view.refresh == Refresh::Requested {
+        view.refresh = Refresh::Running;
+        let weeks = view.report.weeks.len() / 2;
+        let (api, sender) = (api.clone(), sender.clone());
+        thread::spawn(move || {
+            let result = Report::load(&api, Local::now().date_naive(), weeks);
+            let _ = sender.send(Message::Refreshed(result.map_err(|err| format!("{err:#}"))));
+        });
+    }
+    let Some(job) = view.job.take() else { return };
+    let zones = view.base.zones.clone();
+    let (api, sender) = (api.clone(), sender.clone());
+    thread::spawn(move || {
+        let message = match job {
+            Job::Check(changes) => {
+                let result = api.conflicts(&changes, &zones);
+                Message::Checked(result.map_err(|err| format!("{err:#}")))
+            }
+            Job::Send(changes) => {
+                let outcome = api.send(&changes, &zones, |done| {
+                    let _ = sender.send(Message::Progress(done));
+                });
+                let sent = outcome.sent.iter().map(|(_, c)| c.clone()).collect();
+                let journal = write_journal(sent).err().map(|err| err.to_string());
+                Message::Sent(Sent { outcome, journal })
+            }
+        };
+        let _ = sender.send(message);
+    });
+}
+
+fn write_journal(changes: Vec<Change>) -> io::Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let path = journal::path().ok_or_else(|| io::Error::other("no HOME"))?;
+    let at = Local::now();
+    journal::append(&path, journal::Entry { at, changes })
+}
+
+pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
     let result = (|| {
         let mut terminal = ratatui::try_init()?;
+        let api = Arc::new(api);
         let mut view = View::new(report, Settings::load());
         let mut streams: HashMap<String, Load> = HashMap::new();
         let (sender, receiver) = mpsc::channel();
-        let (refreshed_tx, refreshed) = mpsc::channel();
         let mut dirty = true;
         loop {
-            if view.refresh == Refresh::Requested {
-                view.refresh = Refresh::Running;
-                let weeks = view.report.weeks.len() / 2;
-                let sender = refreshed_tx.clone();
-                thread::spawn(move || {
-                    let result = Report::load(Local::now().date_naive(), weeks);
-                    let _ = sender.send(result.map_err(|err| format!("{err:#}")));
-                });
-            }
-            if let Ok(result) = refreshed.try_recv() {
-                match result {
-                    Ok(fresh) => {
-                        view.replace(fresh);
-                        streams.clear();
-                        view.refresh = Refresh::Idle;
-                    }
-                    Err(err) => view.refresh = Refresh::Failed(err),
-                }
-                dirty = true;
-            }
+            start(&mut view, &api, &sender);
             for id in view.wanted() {
                 if !streams.contains_key(&id) {
                     streams.insert(id.clone(), Load::Pending);
-                    let sender = sender.clone();
+                    let (api, sender) = (api.clone(), sender.clone());
                     thread::spawn(move || {
-                        let result = Streams::load(&id).map_err(|err| format!("{err:#}"));
-                        let _ = sender.send((id, result));
+                        let result = Streams::load(&api, &id).map_err(|err| format!("{err:#}"));
+                        let _ = sender.send(Message::Streams(id, result));
                     });
                 }
             }
-            while let Ok((id, result)) = receiver.try_recv() {
-                streams.insert(id, result.map_or_else(Load::Failed, Load::Ready));
+            while let Ok(message) = receiver.try_recv() {
                 dirty = true;
+                match message {
+                    Message::Refreshed(Ok(fresh)) => {
+                        // A refresh asked for meanwhile knows of changes this one may have missed.
+                        if view.refresh == Refresh::Running {
+                            view.refresh = Refresh::Idle;
+                        }
+                        view.replace(fresh);
+                        streams.clear();
+                    }
+                    Message::Refreshed(Err(err)) => view.refresh = Refresh::Failed(err),
+                    Message::Streams(id, result) => {
+                        streams.insert(id, result.map_or_else(Load::Failed, Load::Ready));
+                    }
+                    Message::Checked(result) => view.checked(result),
+                    Message::Progress(done) => view.progress(done),
+                    Message::Sent(sent) => {
+                        if !view.sent(sent) {
+                            return Ok(());
+                        }
+                    }
+                }
             }
             if dirty {
                 terminal.draw(|frame| view.draw(frame, &streams, color))?;
@@ -988,12 +915,104 @@ mod tests {
         assert!(footer(&view).contains("2 unsent changes"));
         view.press(key(KeyCode::Esc));
         assert!(view.press(char_key('q')) && !view.press(char_key('d')));
-        view.asking = false;
+        view.mode = Mode::Normal;
         view.press(char_key('u'));
         assert_eq!((view.day, view.draft.changes.len()), (28, 1));
         view.press(char_key('u'));
         assert_eq!((view.day, view.pair), (32, 1), "undo goes to the change");
         assert!(!view.press(char_key('q')));
+    }
+
+    fn sent(view: &View, error: Option<&str>, n: usize) -> Sent {
+        let changes = view.draft.changes.iter().take(n);
+        Sent {
+            outcome: crate::api::Outcome {
+                sent: changes.map(|(k, c)| (*k, c.clone())).collect(),
+                error: error.map(Into::into),
+            },
+            journal: None,
+        }
+    }
+
+    #[test]
+    fn sending_waits_for_the_check_and_for_every_conflict() {
+        let mut view = drafting();
+        for c in "jd:w".chars() {
+            view.press(char_key(c));
+        }
+        view.press(key(KeyCode::Enter));
+        assert!(matches!(view.job.take(), Some(Job::Check(_))));
+        view.press(key(KeyCode::Enter));
+        assert!(view.job.is_none(), "not before the check is in");
+        let theirs = crate::draft::tests::event(2, 4, "Easy 60m");
+        let plan = crate::workout::PlanKey::Sent(2);
+        view.checked(Ok([(plan, Some(theirs))].into()));
+        view.press(key(KeyCode::Enter));
+        assert!(view.job.is_none(), "not over a conflict");
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        terminal
+            .draw(|f| view.draw(f, &HashMap::new(), true))
+            .unwrap();
+        let plain = screen(&terminal);
+        for text in ["there: Fri 12-04 Easy 60m", "o keep yours", "- deleted"] {
+            assert!(plain.contains(text), "{text}\n{plain}");
+        }
+        view.press(char_key('o'));
+        view.press(key(KeyCode::Enter));
+        assert!(matches!(view.job.take(), Some(Job::Send(_))));
+        view.press(key(KeyCode::Esc));
+        assert!(
+            matches!(view.mode, Mode::Review(_)),
+            "stays up while sending"
+        );
+        let load = view.report.weeks[4].plan.load;
+        assert!(view.sent(sent(&view, None, 1)));
+        assert!(footer(&view).contains("Sent 1 change · :revert undoes it"));
+        assert!(view.draft.changes.is_empty() && view.refresh == Refresh::Requested);
+        assert_eq!(
+            (view.base.weeks[4].plan.load, view.base.events.len()),
+            (load, 2)
+        );
+        view.press(char_key('W'));
+        assert!(footer(&view).contains("Nothing to send"));
+    }
+
+    #[test]
+    fn a_partial_send_keeps_the_rest_and_quitting_can_send_first() {
+        let mut view = drafting();
+        for c in "jd".chars() {
+            view.press(char_key(c));
+        }
+        view.go(33);
+        for c in "dqw".chars() {
+            assert!(view.press(char_key(c)));
+        }
+        view.checked(Ok(Conflicts::new()));
+        view.press(key(KeyCode::Enter));
+        assert!(
+            view.sent(sent(&view, Some("no luck"), 1)),
+            "stays when something is left"
+        );
+        let line = footer(&view);
+        assert!(line.contains("DRAFT  1 change"), "{line}");
+        assert!(
+            line.contains("Sent 1 of 2 · no luck · the rest is still in your draft"),
+            "{line}"
+        );
+        for c in ":wq".chars() {
+            view.press(char_key(c));
+        }
+        view.press(key(KeyCode::Enter));
+        view.checked(Err("Couldn't reach Intervals.icu".into()));
+        view.job = None;
+        view.press(key(KeyCode::Enter));
+        assert!(
+            matches!(view.job, Some(Job::Check(_))),
+            "Enter checks again"
+        );
+        view.checked(Ok(Conflicts::new()));
+        view.press(key(KeyCode::Enter));
+        assert!(!view.sent(sent(&view, None, 1)), "sent, so it quits");
     }
 
     #[test]
