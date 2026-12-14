@@ -157,7 +157,10 @@ shortcuts! {
     Library [LIB_APPEND = Char('a'), LIB_INSERT = Char('i'), LIB_CHANGE = Char('c')] "append / insert / clear name" "";
     Library [LIB_YANK = Char('y'), LIB_PASTE = Char('p')] "yank current or marked / paste copies" "";
     Library [LIB_CONFIRM = Char('D')] "confirm reviewed deletion" "";
-    Library [LIB_MARK = Char(' '), LIB_ALL = Char('V')] "mark one / all filtered" "";
+    Library [LIB_RANGE = Char('v'), LIB_MARKS = Char('V')] "select range / start individual marks" "";
+    Library [LIB_MARK = Char(' ')] "toggle one template" "";
+    Library [LIB_ALL = Char('a')] "toggle all filtered templates" "" Ctrl;
+    Library [LIB_BULK = Char('E')] "edit selection or pending copies as text" "";
     Library [LIB_SEARCH = Char('/')] "search name or folder" "";
     Library [REPLACE = Char('r'), BOTH = Char('k')] "replace template / keep both" "";
     Text [WORD = Char('w'), CLEAR = Char('u')] "delete word / line" "" Ctrl;
@@ -209,7 +212,9 @@ fn shared() -> impl Iterator<Item = (Scope, &'static str, String)> {
             format!("{ROW_DOWN}/{ROW_UP} {PICK_J}/{PICK_K}"),
         ),
         (Library, "filter All / Pace / Power", FILTER.to_string()),
-        (Library, "edit workout", OPEN.to_string()),
+        (Library, "edit current or marked", OPEN.to_string()),
+        (Library, "scroll preview", format!("{PAGE_DOWN}/{PAGE_UP}")),
+        (Picker, "scroll preview", format!("{PAGE_DOWN}/{PAGE_UP}")),
         (Library, "rename / reload", format!("{NAME} / {REFRESH}")),
         (
             Library,

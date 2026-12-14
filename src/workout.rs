@@ -86,6 +86,14 @@ impl PlanEvent {
         format!("name: {}\ndate: {}\n\n{text}\n", self.name, self.day())
     }
 
+    pub fn template_file(&self) -> String {
+        format!(
+            "name: {}\n\n{}\n",
+            self.name,
+            self.description.replace("\r\n", "\n")
+        )
+    }
+
     /// Reads that file back, or says what is wrong with it.
     pub fn read_file(&self, file: &str, zones: &Zones) -> Result<Self, String> {
         let file = file.replace("\r\n", "\n");
@@ -130,6 +138,32 @@ pub fn read_batch<'a>(
     events: impl Iterator<Item = &'a PlanEvent>,
     zones: &Zones,
 ) -> Result<Vec<PlanEvent>, String> {
+    read_sections(text, events, zones, true)
+}
+
+pub fn read_templates(
+    text: &str,
+    events: &[PlanEvent],
+    zones: &Zones,
+) -> Result<Vec<PlanEvent>, String> {
+    if events.len() == 1 {
+        read_sections(
+            &format!("### workout 1\n{text}"),
+            events.iter(),
+            zones,
+            false,
+        )
+    } else {
+        read_sections(text, events.iter(), zones, false)
+    }
+}
+
+fn read_sections<'a>(
+    text: &str,
+    events: impl Iterator<Item = &'a PlanEvent>,
+    zones: &Zones,
+    calendar: bool,
+) -> Result<Vec<PlanEvent>, String> {
     let text = text.replace("\r\n", "\n");
     let mut parts = text.split("\n### workout ");
     let mut out = vec![];
@@ -147,15 +181,19 @@ pub fn read_batch<'a>(
         }
         let mut lines = body.lines();
         if !lines.next().is_some_and(|s| s.starts_with("name:"))
-            || !lines.next().is_some_and(|s| s.starts_with("date:"))
+            || (calendar && !lines.next().is_some_and(|s| s.starts_with("date:")))
             || lines.next() != Some("")
         {
-            return Err(format!(
-                "Workout {number} · keep name, date and a blank line"
-            ));
+            let header = if calendar { "name, date" } else { "name" };
+            return Err(format!("Workout {number} · keep {header} and a blank line"));
         }
         let field = body;
-        if field.trim_end() == event.to_file().trim_end() {
+        let original = if calendar {
+            event.to_file()
+        } else {
+            event.template_file()
+        };
+        if field.trim_end() == original.trim_end() {
             out.push(event.clone());
             continue;
         }

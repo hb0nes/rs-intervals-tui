@@ -206,13 +206,21 @@ impl Api {
     pub fn manage(&self, change: &crate::library::manage::Change, zones: &Zones) -> Result<String> {
         use crate::library::manage::Change;
         let library = self.library(zones)?;
-        let items = match change {
-            Change::Remove(items) => items.as_slice(),
-            Change::Update(pair) => std::slice::from_ref(&pair.0),
+        let items: Vec<_> = match change {
+            Change::Remove(items) => items.iter().collect(),
+            Change::Update(pairs) => {
+                for (item, event) in pairs {
+                    ensure!(
+                        item.event.key == event.key && item.event.start == event.start,
+                        "Template identity changed"
+                    );
+                }
+                pairs.iter().map(|(item, _)| item).collect()
+            }
         };
         ensure!(!items.is_empty(), "No templates selected");
         let mut ids = Vec::new();
-        for item in items {
+        for item in &items {
             let PlanKey::Sent(id) = item.event.key else {
                 bail!("Not a saved template")
             };
@@ -232,17 +240,25 @@ impl Api {
             ids.push(id);
         }
         match change {
-            Change::Update(pair) => {
-                ensure!(pair.0.event.key == pair.1.key, "Template changed");
-                let path = format!("athlete/0/workouts/{}", ids[0]);
-                let body = update(&pair.0.event, &pair.1);
-                ensure!(pair.0.event.start == pair.1.start, "Templates cannot move");
-                if body == json!({}) {
-                    return Ok("Template unchanged".into());
+            Change::Update(pairs) => {
+                for (i, (item, event)) in pairs.iter().enumerate() {
+                    let path = format!("athlete/0/workouts/{}", ids[i]);
+                    let body = update(&item.event, event);
+                    if body == json!({}) {
+                        continue;
+                    }
+                    let result = self.call("PUT", &path, Some(&body));
+                    ensure!(
+                        result.is_ok_and(|(s, _)| s.is_success()),
+                        "Confirmed {i}/{} updates. Check {} before retrying.",
+                        pairs.len(),
+                        item.event.name
+                    );
                 }
-                let (status, _) = self.call("PUT", &path, Some(&body))?;
-                ensure!(status.is_success(), "Update failed ({status})");
-                Ok(format!("Saved {}", pair.1.name))
+                Ok(format!(
+                    "Saved {}",
+                    crate::planner::count(pairs.len(), "template")
+                ))
             }
             Change::Remove(_) => {
                 for (i, id) in ids.iter().enumerate() {
@@ -660,6 +676,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bulk_template_edit_checks_every_original_and_reports_partial_updates() {
+        use crate::library::manage::{Change as Task, Item};
+        let zones = Zones::default();
+        for status in [200, 409] {
+            let (api, log) = stub(move |request, _| match request {
+                "GET folders" => (
+                    200,
+                    json!([{"id":7,"type":"FOLDER","name":"Runs","children":[
+                        {"id":41,"type":"Run","name":"Sub-T 1","description":"- 12m 70% Pace"},
+                        {"id":42,"type":"Run","name":"Sub-T 2","description":"- 12m 70% Pace"}
+                    ]}]),
+                ),
+                "PUT workouts/41" => (200, json!({})),
+                "PUT workouts/42" => (status, json!({})),
+                _ => (404, json!({})),
+            });
+            let pairs: Vec<_> = api
+                .library(&zones)
+                .unwrap()
+                .remove(0)
+                .workouts
+                .into_iter()
+                .map(|event| {
+                    let edited = event.with_text("- 9m 70% Pace".into(), &zones);
+                    (
+                        Item {
+                            folder: 7,
+                            name: "Runs".into(),
+                            event,
+                        },
+                        edited,
+                    )
+                })
+                .collect();
+            let mut stale = pairs.clone();
+            stale[1].0.event.updated = Some("older".into());
+            assert!(api.manage(&Task::Update(stale), &zones).is_err());
+            assert!(log.lock().unwrap().iter().all(|(r, _)| r == "GET folders"));
+            let result = api.manage(&Task::Update(pairs), &zones);
+            if status == 409 {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Confirmed 1/2 updates")
+                );
+            } else {
+                assert_eq!(result.unwrap(), "Saved 2 templates");
+            }
+            let calls = log.lock().unwrap();
+            assert_eq!(calls.len(), 5);
+            for (i, (r, body)) in calls[3..].iter().enumerate() {
+                assert_eq!(r, &format!("PUT workouts/{}", 41 + i));
+                assert_eq!(*body, json!({"description":"- 9m 70% Pace"}));
+            }
+        }
+    }
+
+    #[test]
     fn library_checks_all_targets_before_writing_and_reports_partial_deletes() {
         use crate::library::manage::{Change as Task, Item};
         let zones = Zones::default();
@@ -698,7 +773,7 @@ pub(crate) mod tests {
             );
             let mut renamed = items[0].event.clone();
             renamed.name = "Climbs".into();
-            api.manage(&Task::Update(Box::new((items[0].clone(), renamed))), &zones)
+            api.manage(&Task::Update(vec![(items[0].clone(), renamed)]), &zones)
                 .unwrap();
             let result = api.manage(&Task::Remove(items), &zones);
             if status == 409 {

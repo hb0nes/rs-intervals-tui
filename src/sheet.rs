@@ -146,7 +146,7 @@ fn tokens(s: &str) -> Vec<&str> {
 }
 
 // Align tokens across insertions too. Bound the table for long imported notes.
-fn diff(text: &str, other: &str, color: Color) -> Vec<Span<'static>> {
+pub(crate) fn diff(text: &str, other: &str, color: Color) -> Vec<Span<'static>> {
     let (a, b) = (tokens(text), tokens(other));
     let mut changed = vec![true; a.len()];
     let width = b.len() + 1;

@@ -1,9 +1,11 @@
 //! Run templates in library folders. Calendar and plan entries stay separate.
+mod review;
 use super::*;
 use crate::{
     planner::Writing,
     ui::{self, ACCENT, EASY, HARD},
 };
+use review::Review;
 use std::collections::BTreeSet;
 
 #[derive(Clone)]
@@ -14,8 +16,9 @@ pub struct Item {
 }
 pub enum Change {
     Remove(Vec<Item>),
-    Update(Box<(Item, PlanEvent)>),
+    Update(Vec<(Item, PlanEvent)>),
 }
+#[derive(Default)]
 pub struct Paste {
     pub folder: i64,
     pub name: String,
@@ -55,9 +58,9 @@ enum State {
     List,
     Search,
     Rename(Box<Item>, Input),
-    Paste(Paste, usize),
-    Text(Option<Box<Item>>, Option<String>),
-    Confirm(Change, usize),
+    Review(Box<Review>),
+    Create(Option<String>),
+    Delete(Vec<Item>, usize),
     Sending,
 }
 #[derive(Default)]
@@ -66,6 +69,8 @@ pub struct Manager {
     target: usize,
     at: usize,
     marks: BTreeSet<PlanKey>,
+    anchor: Option<usize>,
+    preview: Preview,
     focus_after_save: Option<(i64, String)>,
     state: State,
     notice: Option<String>,
@@ -101,19 +106,34 @@ impl Manager {
         .map(|i| all[i].clone())
         .collect()
     }
+    fn clear_marks(&mut self) {
+        self.anchor = None;
+        self.marks.clear();
+    }
+
+    fn move_to(&mut self, at: usize, items: &[Item]) {
+        self.at = at;
+        self.preview.reset();
+        if let Some(anchor) = self.anchor {
+            self.marks = items
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (anchor.min(at)..=anchor.max(at)).contains(i))
+                .map(|(_, i)| i.event.key)
+                .collect();
+        }
+    }
+
     pub fn footer(&self) -> Line<'static> {
         let text = match &self.state {
             State::List => format!(
-                "{PICK_J}/{PICK_K} move · {LIB_SEARCH} search · {LIB_MARK} mark · {LIB_ALL} all · {REFRESH} reload · {HELP} help"
+                "{PICK_J}/{PICK_K} move · {LIB_RANGE} range · {LIB_MARKS} mark · {LIB_ALL} all · {LIB_SEARCH} search · {HELP} help"
             ),
-            State::Paste(..) => "Creates new templates. Originals stay in place.".into(),
+            State::Review(review) => review.footer(),
             State::Search => format!("{OPEN} finish search · {BACK} clear"),
             State::Rename(..) => format!("{OPEN} review · {BACK} cancel"),
-            State::Text(..) => format!("{LIB_EDIT} fix text · {BACK} cancel"),
-            State::Confirm(Change::Remove(_), _) => {
-                "Deletion is permanent. Calendar workouts stay in place.".into()
-            }
-            State::Confirm(..) => "Save this change directly to the library?".into(),
+            State::Create(..) => format!("{LIB_EDIT} fix text · {BACK} cancel"),
+            State::Delete(..) => "Deletion is permanent. Calendar workouts stay in place.".into(),
             State::Sending => "Updating library…".into(),
         };
         Line::from(vec![
@@ -122,87 +142,55 @@ impl Manager {
         ])
     }
     pub fn draw(&self, view: &View, buf: &mut Buffer, area: Rect) {
-        if let State::Paste(paste, at) = &self.state {
-            let rows = paste
-                .events
-                .iter()
-                .map(|event| {
-                    Row::new(Line::styled(format!("+ {}", event.name), EASY))
-                        .right(clock(event.metrics.secs))
-                })
-                .collect::<Vec<_>>();
-            let title = format!(
-                "Paste {} into {}",
-                count(rows.len(), "template"),
-                paste.name
-            );
-            let keys = format!(
-                "{LEFT}/{RIGHT} folder · {ROW_DOWN}/{ROW_UP} inspect · {OPEN} paste · {BACK} cancel"
-            );
-            sheet::draw(buf, area, (&title, &keys), &rows, *at, true);
-            return;
+        if let State::Review(review) = &self.state {
+            return review.draw(buf, area);
         }
-        if let State::Confirm(change, at) = &self.state {
-            match change {
-                Change::Remove(items) => {
-                    let rows: Vec<_> = items
-                        .iter()
-                        .map(|i| {
-                            Row::new(Line::styled(format!("− {}", i.event.name), HARD))
-                                .right(i.name.clone())
-                        })
-                        .collect();
-                    sheet::draw(
-                        buf,
-                        area,
-                        (
-                            &format!("Delete {} library templates?", items.len()),
-                            &format!(
-                                "{ROW_DOWN}/{ROW_UP} inspect · {LIB_CONFIRM} delete permanently · {BACK} cancel"
-                            ),
-                        ),
-                        &rows,
-                        *at,
-                        true,
-                    );
-                }
-                Change::Update(pair) => {
-                    let mut rows = vec![];
-                    for (label, e, col) in [
-                        ("Before", &pair.0.event, ui::PLAN),
-                        ("After", &pair.1, EASY),
-                    ] {
-                        rows.push(
-                            Row::new(Line::styled(format!("{label} · {}", e.name), col))
-                                .right(clock(e.metrics.secs)),
-                        );
-                        rows.extend(e.description.lines().map(|l| Row::new(format!("  {l}"))));
-                    }
-                    sheet::draw(
-                        buf,
-                        area,
-                        (
-                            "Update library template",
-                            &format!("{ROW_DOWN}/{ROW_UP} inspect · {OPEN} save · {BACK} cancel"),
-                        ),
-                        &rows,
-                        (*at).min(rows.len() - 1),
-                        true,
-                    );
-                }
-            }
+        if let State::Delete(items, at) = &self.state {
+            let rows: Vec<_> = items
+                .iter()
+                .map(|i| {
+                    Row::new(Line::styled(format!("− {}", i.event.name), HARD))
+                        .right(i.name.clone())
+                })
+                .collect();
+            sheet::draw(
+                buf,
+                area,
+                (
+                    &format!("Delete {} library templates?", items.len()),
+                    &format!(
+                        "{ROW_DOWN}/{ROW_UP} inspect · {LIB_CONFIRM} delete permanently · {BACK} cancel"
+                    ),
+                ),
+                &rows,
+                *at,
+                true,
+            );
             return;
         }
         let items = self.visible(view);
         let title = format!(
-            "Run library · {} shown · {} marked",
+            "Run library · {} shown · {} marked{}",
             items.len(),
-            self.marks.len()
+            self.marks.len(),
+            if self.anchor.is_some() {
+                " · RANGE"
+            } else if !self.marks.is_empty() {
+                " · Space toggle"
+            } else {
+                ""
+            }
         );
-        let keys = format!(
-            "{LIB_ADD} new · {OPEN}/{LIB_EDIT} edit · {LIB_APPEND}/{LIB_CHANGE}/{LIB_INSERT} name · {LIB_YANK} yank · {LIB_PASTE} paste · {LIB_DELETE} delete"
-        );
-        let inner = sheet::frame(buf, area, (&title, &keys), 22);
+        let keys = if self.marks.is_empty() {
+            format!(
+                "{LIB_ADD} new · {OPEN}/{LIB_EDIT} edit · {LIB_APPEND}/{LIB_CHANGE}/{LIB_INSERT} name · {LIB_YANK} yank · {LIB_PASTE} paste · {LIB_DELETE} delete"
+            )
+        } else {
+            format!(
+                "{OPEN}/{LIB_EDIT} edit marked · {LIB_YANK} yank · {LIB_DELETE} delete · {LIB_MARK} toggle · {BACK} clear"
+            )
+        };
+        let inner = sheet::frame(buf, area, (&title, &keys), area.height.min(36));
         if inner.height < 5 {
             return;
         }
@@ -217,10 +205,19 @@ impl Manager {
             _ => Paragraph::new(format!("Search  {}", self.query.value())).render(line(1), buf),
         }
         let at = self.at.min(items.len().saturating_sub(1));
-        let room = usize::from(inner.height.saturating_sub(7).max(1));
+        let available = Rect {
+            height: inner.height - 3,
+            ..line(2)
+        };
+        let (room, preview) = Preview::split(available, items.len());
         let top = (at + 1).saturating_sub(room);
+        let widest = items
+            .iter()
+            .map(|item| Line::raw(&item.event.name).width())
+            .max()
+            .unwrap_or(0) as u16;
         for (i, item) in items.iter().enumerate().skip(top).take(room) {
-            let mut r = line(3 + (i - top) as u16);
+            let mut r = line(2 + (i - top) as u16);
             let mark = if self.marks.contains(&item.event.key) {
                 "✓"
             } else {
@@ -231,6 +228,9 @@ impl Manager {
                 ACCENT,
             ))
             .render(r, buf);
+            if self.marks.contains(&item.event.key) {
+                buf.set_style(r, Style::new().bg(TINT));
+            }
             if i == at {
                 buf.set_style(r, Style::new().bg(TINT).bold());
             }
@@ -241,23 +241,11 @@ impl Manager {
             {
                 crate::planner::draw_input(buf, r, input);
             } else {
-                draw_template(&item.name, &item.event, 30, buf, r);
+                draw_template(&item.name, &item.event, widest, buf, r);
             }
         }
-        if inner.height >= 9
-            && let Some(item) = items.get(at)
-        {
-            for (i, l) in item
-                .event
-                .description
-                .lines()
-                .filter(|l| !l.is_empty())
-                .take(3)
-                .enumerate()
-            {
-                Paragraph::new(Line::styled(l, MUTED))
-                    .render(line(inner.height - 4 + i as u16), buf);
-            }
+        if let Some(item) = items.get(at) {
+            self.preview.workout(buf, preview, &item.event, "");
         }
         let message = match &view.fetch {
             Refresh::Running | Refresh::Requested => "Loading library…",
@@ -280,17 +268,17 @@ impl Manager {
     }
 }
 
-fn write(item: Option<&Item>, retry: Option<&str>) -> Writing {
-    let e = item.map(|i| i.event.clone()).unwrap_or_else(|| PlanEvent {
+fn create(retry: Option<&str>) -> Writing {
+    let event = PlanEvent {
         name: "New run".into(),
         sport: "Run".into(),
         description: crate::steps::STEADY.into(),
         ..Default::default()
-    });
+    };
     let text = retry
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("name: {}\n\n{}\n", e.name, e.description));
-    let mut w = Writing::new(e, None);
+        .unwrap_or_else(|| event.template_file());
+    let mut w = Writing::new(event, None);
     w.text = text;
     w
 }
@@ -322,7 +310,13 @@ impl View {
         let Mode::Manage(m) = &mut self.mode else {
             return;
         };
-        let State::Text(old, retry) = &mut m.state else {
+        if let State::Review(review) = &mut m.state {
+            if review.written(result, &self.base.zones) {
+                m.state = State::List;
+            }
+            return;
+        }
+        let State::Create(retry) = &mut m.state else {
             return;
         };
         let text = match result {
@@ -338,13 +332,10 @@ impl View {
                 return;
             }
         };
-        let base = old
-            .as_ref()
-            .map(|i| i.event.clone())
-            .unwrap_or_else(|| PlanEvent {
-                sport: "Run".into(),
-                ..Default::default()
-            });
+        let base = PlanEvent {
+            sport: "Run".into(),
+            ..Default::default()
+        };
         let event = match base.read_file(&text, &self.base.zones) {
             Ok(e)
                 if !e.name.trim().is_empty()
@@ -363,23 +354,19 @@ impl View {
             }
         };
         m.notice = None;
-        if let Some(item) = old.take() {
-            m.state = State::Confirm(Change::Update(Box::new((*item, event))), 0);
-        } else {
-            m.state = State::List;
-            let Mode::Manage(back) = std::mem::take(&mut self.mode) else {
-                return;
-            };
-            self.mode = Mode::Save(Box::new(Save {
-                back: Some(back),
-                name: event.name.clone().into(),
-                event,
-                at: 0,
-                folder: Input::default(),
-                ask: Ask::Folder,
-                problem: None,
-            }));
-        }
+        m.state = State::List;
+        let Mode::Manage(back) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        self.mode = Mode::Save(Box::new(Save {
+            back: Some(back),
+            name: event.name.clone().into(),
+            event,
+            at: 0,
+            folder: Input::default(),
+            ask: Ask::Folder,
+            problem: None,
+        }));
     }
 
     pub fn press_manager(&mut self, key: KeyEvent) {
@@ -398,6 +385,7 @@ impl View {
         }
         if matches!(code, keys::BACK) || STOP.matches(key) {
             match m.state {
+                State::List if !m.marks.is_empty() => m.clear_marks(),
                 State::List => self.mode = Mode::Normal,
                 _ => {
                     if matches!(m.state, State::Search) {
@@ -434,82 +422,60 @@ impl View {
                         name: input.value().trim().into(),
                         ..item.event.clone()
                     };
-                    m.state = State::Confirm(Change::Update(Box::new(((**item).clone(), new))), 0);
+                    m.state = State::Review(Box::new(Review::rename((**item).clone(), new)));
                 } else {
                     type_into(input, key);
                 }
             }
-            State::Paste(paste, at) => {
-                let Some(index) = folders.iter().position(|f| f.id == paste.folder) else {
-                    m.notice = Some("Folder missing. Reload the library.".into());
-                    m.state = State::List;
-                    return;
-                };
-                match code {
-                    keys::LEFT | keys::RIGHT => {
-                        let shift = if code == keys::LEFT {
-                            folders.len() - 1
-                        } else {
-                            1
-                        };
-                        *paste = Paste::new(
-                            folders[(index + shift) % folders.len()],
-                            &self.collection.yanked,
-                        );
-                    }
-                    keys::ROW_DOWN => *at = (*at + 1) % paste.events.len(),
-                    keys::ROW_UP => *at = (*at + paste.events.len() - 1) % paste.events.len(),
-                    _ if OPEN.matches(key) => {
+            State::Review(review) => {
+                if LIB_BULK.matches(key) || LIB_EDIT.matches(key) {
+                    self.writing = Some(review.writing());
+                } else if let Some(job) = review.press(key, &folders, &self.collection.yanked) {
+                    if let Job::PasteTemplates(paste) = &job {
                         m.focus_after_save = Some((paste.folder, paste.events[0].name.clone()));
-                        let State::Paste(paste, _) =
-                            std::mem::replace(&mut m.state, State::Sending)
-                        else {
-                            return;
-                        };
-                        self.job = Some(Job::PasteTemplates(paste));
                     }
-                    _ => {}
+                    m.state = State::Sending;
+                    self.job = Some(job);
                 }
             }
-            State::Text(item, retry) => {
+            State::Create(retry) => {
                 if LIB_EDIT.matches(key) || OPEN.matches(key) {
-                    self.writing = Some(write(item.as_deref(), retry.as_deref()));
+                    self.writing = Some(create(retry.as_deref()));
                 }
             }
-            State::Confirm(task, at) => {
-                let (confirm, len) = match task {
-                    Change::Remove(v) => (LIB_CONFIRM.matches(key), v.len()),
-                    Change::Update(pair) => (
-                        OPEN.matches(key),
-                        pair.0.event.description.lines().count()
-                            + pair.1.description.lines().count()
-                            + 2,
-                    ),
-                };
-                if confirm {
-                    let State::Confirm(task, _) = std::mem::replace(&mut m.state, State::Sending)
-                    else {
-                        return;
-                    };
-                    self.job = Some(Job::Manage(task));
-                } else if matches!(code, keys::ROW_DOWN | keys::ROW_UP) {
-                    *at = if code == keys::ROW_DOWN {
-                        (*at + 1).min(len - 1)
-                    } else {
-                        at.saturating_sub(1)
-                    };
+            State::Delete(items, at) => {
+                if LIB_CONFIRM.matches(key) {
+                    let selected = std::mem::take(items);
+                    m.state = State::Sending;
+                    self.job = Some(Job::Manage(Change::Remove(selected)));
+                } else if code == keys::ROW_DOWN {
+                    *at = (*at + 1).min(items.len() - 1);
+                } else if code == keys::ROW_UP {
+                    *at = at.saturating_sub(1);
                 }
             }
             State::List => {
                 m.notice = None;
+                if m.preview.scroll(key) {
+                    return;
+                }
                 if FILTER.matches(key) {
                     m.target = (m.target + 1) % 3;
                     m.at = 0;
-                    m.marks.clear();
+                    m.preview.reset();
+                    m.clear_marks();
+                    return;
+                }
+                if LIB_ALL.matches(key) && self.fetch == Refresh::Idle {
+                    let all = m.marks.len() == n;
+                    m.clear_marks();
+                    if !all {
+                        m.marks = items.iter().map(|i| i.event.key).collect();
+                    }
                     return;
                 }
                 if let Some(at) = palette::moved(key, Some(m.at), n) {
-                    m.at = at;
+                    m.move_to(at, &items);
                     return;
                 }
                 if key
@@ -522,29 +488,40 @@ impl View {
                     keys::CLOSE => self.mode = Mode::Normal,
                     keys::REFRESH => {
                         self.fetch = Refresh::Requested;
-                        m.marks.clear();
+                        m.clear_marks();
+                        m.preview.reset();
                     }
-                    keys::ROW_DOWN if n > 0 => m.at = (m.at + 1) % n,
-                    keys::ROW_UP if n > 0 => m.at = (m.at + n - 1) % n,
+                    keys::ROW_DOWN if n > 0 => m.move_to((m.at + 1) % n, &items),
+                    keys::ROW_UP if n > 0 => m.move_to((m.at + n - 1) % n, &items),
                     keys::LIB_SEARCH => {
                         m.state = State::Search;
-                        m.marks.clear();
+                        m.clear_marks();
+                        m.preview.reset();
                     }
                     _ if self.fetch != Refresh::Idle => {
                         m.notice = Some(format!("{REFRESH} reload library before editing"))
                     }
-                    keys::LIB_ALL => {
-                        if m.marks.len() == n {
-                            m.marks.clear();
-                        } else {
-                            m.marks = items.iter().map(|i| i.event.key).collect();
+                    keys::LIB_RANGE if n > 0 => {
+                        let was_range = m.anchor.is_some();
+                        m.clear_marks();
+                        if !was_range {
+                            m.anchor = Some(m.at);
+                            m.move_to(m.at, &items);
                         }
                     }
-                    keys::LIB_MARK => {
-                        if let Some(item) = picked
-                            && !m.marks.insert(item.event.key)
-                        {
-                            m.marks.remove(&item.event.key);
+                    keys::LIB_MARKS if n > 0 => {
+                        let was_marked = m.anchor.is_none() && !m.marks.is_empty();
+                        m.clear_marks();
+                        if !was_marked {
+                            m.marks.insert(items[m.at].event.key);
+                        }
+                    }
+                    keys::LIB_MARK if n > 0 => {
+                        if m.anchor.take().is_none() {
+                            let key = items[m.at].event.key;
+                            if !m.marks.insert(key) {
+                                m.marks.remove(&key);
+                            }
                         }
                     }
                     keys::LIB_PASTE => {
@@ -556,12 +533,21 @@ impl View {
                             .find(|f| picked.is_some_and(|i| i.folder == f.id))
                             .or(folders.first())
                         {
-                            m.state = State::Paste(Paste::new(folder, &self.collection.yanked), 0);
+                            m.state = State::Review(Box::new(Review::paste(
+                                folder,
+                                &self.collection.yanked,
+                            )));
                         } else {
                             m.notice = Some("No library folders available".into());
                         }
                     }
-                    keys::LIB_DELETE | keys::LIB_YANK if n > 0 => {
+                    keys::LIB_DELETE
+                    | keys::LIB_YANK
+                    | keys::LIB_EDIT
+                    | keys::LIB_BULK
+                    | keys::OPEN
+                        if n > 0 =>
+                    {
                         let selected = if m.marks.is_empty() {
                             vec![items[m.at].clone()]
                         } else {
@@ -580,13 +566,21 @@ impl View {
                             ));
                             self.collection.yanked =
                                 selected.into_iter().map(|i| i.event).collect();
-                            m.marks.clear();
+                            m.clear_marks();
+                        } else if code == keys::LIB_DELETE {
+                            m.state = State::Delete(selected, 0);
                         } else {
-                            m.state = State::Confirm(Change::Remove(selected), 0);
+                            let review = Review::edit(selected);
+                            self.writing = Some(review.writing());
+                            m.state = State::Review(Box::new(review));
                         }
                     }
                     keys::NAME | keys::LIB_APPEND | keys::LIB_INSERT | keys::LIB_CHANGE => {
-                        if let Some(item) = picked {
+                        if !m.marks.is_empty() {
+                            m.notice = Some(format!(
+                                "{LIB_EDIT} edit marked names · {BACK} clear selection"
+                            ));
+                        } else if let Some(item) = picked {
                             let mut input: Input = if code == keys::LIB_CHANGE {
                                 Input::default()
                             } else {
@@ -598,16 +592,9 @@ impl View {
                             m.state = State::Rename(Box::new(item.clone()), input);
                         }
                     }
-                    keys::OPEN | keys::LIB_EDIT | keys::LIB_ADD => {
-                        let item = if code == keys::LIB_ADD {
-                            None
-                        } else if let Some(item) = picked {
-                            Some(Box::new(item.clone()))
-                        } else {
-                            return;
-                        };
-                        self.writing = Some(write(item.as_deref(), None));
-                        m.state = State::Text(item, None);
+                    keys::LIB_ADD => {
+                        self.writing = Some(create(None));
+                        m.state = State::Create(None);
                     }
                     _ => {}
                 }
@@ -620,7 +607,8 @@ impl View {
         self.fetch = Refresh::Requested;
         if let Mode::Manage(m) = &mut self.mode {
             m.state = State::List;
-            m.marks.clear();
+            m.clear_marks();
+            m.preview.reset();
             if result.is_err() {
                 m.focus_after_save = None;
             }

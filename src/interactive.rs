@@ -1725,7 +1725,9 @@ mod tests {
         assert!(draw(&v).contains("Easy 45m (copy)"));
         type_keys(&mut v, "l");
         assert!(draw(&v).contains("into Workouts") && !draw(&v).contains("(copy)"));
-        type_keys(&mut v, "\x1bVyp");
+        type_keys(&mut v, "\x1b");
+        v.press(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        type_keys(&mut v, "yp");
         assert!(v.job.is_none());
         assert!(draw(&v).contains("Paste 2 templates into Singles"));
         type_keys(&mut v, "\n");
@@ -1794,6 +1796,173 @@ mod tests {
     }
 
     #[test]
+    fn library_preview_scrolls_in_both_lists_without_moving_the_cursor() {
+        for open in ["b", "o"] {
+            let mut v = library_week();
+            type_keys(&mut v, open);
+            let render = |v: &mut View, h| {
+                let mut t = Terminal::new(TestBackend::new(80, h)).unwrap();
+                t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+                screen(&t)
+            };
+            let full = render(&mut v, 24);
+            assert!(
+                full.contains("Warmup") && full.contains("intensity=cooldown"),
+                "{full}"
+            );
+            assert!(!full.contains("Ctrl-D/Ctrl-U"));
+            let top = render(&mut v, 15);
+            assert!(
+                top.contains("Warmup") && top.contains("Ctrl-D/Ctrl-U"),
+                "{top}"
+            );
+            assert!(!top.contains("intensity=cooldown"));
+            let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+            for _ in 0..10 {
+                v.press(ctrl('d'));
+            }
+            let end = render(&mut v, 15);
+            assert!(
+                end.contains("intensity=cooldown") && !end.contains("Warmup"),
+                "{end}"
+            );
+            v.press(ctrl('u'));
+            assert_ne!(render(&mut v, 15), end);
+            v.press(ctrl('j'));
+            assert!(render(&mut v, 15).contains("Warmup"));
+            v.press(ctrl('k'));
+            let restored = render(&mut v, 15);
+            assert!(
+                restored.contains("Sub-T 1x6m · 31m")
+                    && restored.contains("1-4/7")
+                    && restored.contains("Warmup"),
+                "{restored}"
+            );
+            assert!(v.draft.changes.is_empty());
+        }
+    }
+
+    fn library_week() -> View {
+        let mut v = big_week();
+        let mut folders = crate::library::tests::library();
+        let runs = &mut folders[1].workouts;
+        let base = runs[0].clone();
+        runs.clear();
+        for n in 1..=4 {
+            let mut e=base.with_text(format!("Warmup\n- 12m 70% Pace intensity=warmup\n\n{n}x\n- 6m 94% Pace\n- 1m 60% Pace\n\nCooldown\n- 12m 70% Pace intensity=cooldown"),&v.base.zones);
+            e.name = format!("Sub-T {n}x6m");
+            e.key = crate::workout::PlanKey::Sent(10 + n);
+            runs.push(e);
+        }
+        runs.push(base);
+        v.fetch = Refresh::Running;
+        v.shelve(Ok(folders));
+        v
+    }
+
+    #[test]
+    fn library_selection_supports_ranges_individual_marks_and_filtered_all() {
+        let mut v = library_week();
+        type_keys(&mut v, "bvjjk");
+        assert!(draw(&v).contains("2 marked"));
+        type_keys(&mut v, "e");
+        let w = v.writing.take().unwrap();
+        assert_eq!(w.text.matches("### workout").count(), 2);
+        assert!(w.text.contains("Sub-T 1x6m") && w.text.contains("Sub-T 2x6m"));
+        v.written(w, Ok(None));
+        type_keys(&mut v, "\x1bVjj E");
+        let w = v.writing.take().unwrap();
+        assert!(w.text.contains("Sub-T 2x6m") && w.text.contains("Sub-T 4x6m"));
+        assert!(!w.text.contains("Sub-T 3x6m"));
+        v.written(w, Ok(None));
+        type_keys(&mut v, "/Sub-T\n");
+        assert!(draw(&v).contains("4 shown · 0 marked"));
+        let all = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        v.press(all);
+        assert!(draw(&v).contains("4 marked"));
+        v.press(all);
+        assert!(draw(&v).contains("0 marked"));
+        v.press(all);
+        type_keys(&mut v, "\n");
+        assert_eq!(
+            v.writing
+                .take()
+                .unwrap()
+                .text
+                .matches("### workout")
+                .count(),
+            4
+        );
+        assert!(v.job.is_none());
+    }
+
+    #[test]
+    fn invalid_bulk_text_keeps_every_original_and_only_changed_rows_are_sent() {
+        let mut v = library_week();
+        type_keys(&mut v, "bvjjje");
+        let w = v.writing.take().unwrap();
+        assert!(!w.text.contains("date:"));
+        let edited = w.text.replacen(
+            "12m 70% Pace intensity=warmup",
+            "9m 70% Pace intensity=warmup",
+            3,
+        );
+        v.written(w, Ok(Some(edited.replace("4x\n", "100x\n"))));
+        assert!(footer(&v).contains("Workout 4"), "{}", footer(&v));
+        type_keys(&mut v, "\ne");
+        assert!(v.job.is_none());
+        let w = v.writing.take().unwrap();
+        assert!(w.text.contains("100x\n"));
+        v.written(w, Ok(Some(edited)));
+        assert!(draw(&v).contains("3 changed"));
+        assert!(v.job.is_none());
+        type_keys(&mut v, "\n");
+        let Some(Job::Manage(crate::library::manage::Change::Update(pairs))) = v.job.take() else {
+            panic!()
+        };
+        assert_eq!(pairs.len(), 3);
+        for (old, new) in pairs {
+            assert_eq!(old.event.key, new.key);
+            assert_eq!(old.event.metrics.secs - new.metrics.secs, 180.);
+            assert!(new.description.ends_with("12m 70% Pace intensity=cooldown"));
+        }
+        assert!(v.draft.changes.is_empty());
+    }
+
+    #[test]
+    fn edit_pasted_copies_before_saving_and_keep_edits_across_folder_switches() {
+        let mut v = library_week();
+        type_keys(&mut v, "bvjjjype");
+        let w = v.writing.take().unwrap();
+        assert_eq!(w.text.matches("(copy)").count(), 4);
+        let text = w.text.replace(
+            "12m 70% Pace intensity=warmup",
+            "8m 70% Pace intensity=warmup",
+        );
+        v.written(w, Ok(Some(text)));
+        assert!(draw(&v).contains("After · Sub-T"));
+        type_keys(&mut v, "l");
+        assert!(draw(&v).contains("into Workouts"));
+        assert!(v.job.is_none());
+        type_keys(&mut v, "\n");
+        let Some(Job::PasteTemplates(paste)) = v.job.take() else {
+            panic!()
+        };
+        assert_eq!(paste.folder, 8);
+        assert_eq!(paste.events.len(), 4);
+        for e in paste.events {
+            assert!(e.description.contains("- 8m 70% Pace intensity=warmup"));
+            assert!(!e.name.contains("(copy)"));
+        }
+        assert!(
+            v.library.as_ref().unwrap()[1].workouts[0]
+                .description
+                .contains("- 12m 70% Pace intensity=warmup")
+        );
+        assert!(v.draft.changes.is_empty());
+    }
+
+    #[test]
     fn manage_library_from_overview_and_review_only_filtered_templates() {
         let mut v = big_week();
         v.fetch = Refresh::Running;
@@ -1834,7 +2003,7 @@ mod tests {
         let Some(Job::Manage(crate::library::manage::Change::Update(edit))) = v.job.take() else {
             panic!()
         };
-        assert_eq!(edit.1.name, "Hills!");
+        assert_eq!(edit[0].1.name, "Hills!");
         v.managed(Ok("saved".into()));
         v.fetch = Refresh::Idle;
         type_keys(&mut v, "e");

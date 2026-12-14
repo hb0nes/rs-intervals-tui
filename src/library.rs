@@ -1,7 +1,9 @@
 //! The Intervals.icu workout library: planning from its templates, and saving workouts to it.
 
 pub mod manage;
+mod preview;
 use crate::keys;
+use preview::Preview;
 use ratatui::{
     buffer::Buffer,
     crossterm::event::KeyEvent,
@@ -158,7 +160,7 @@ fn filter_bar(buf: &mut Buffer, r: Rect, target: usize) {
 pub struct Picker {
     source: usize,
     target: usize,
-    scroll: usize,
+    preview: Preview,
     input: Input,
     at: usize,
     /// Where the cursor was, which is where the workout goes.
@@ -284,7 +286,7 @@ impl View {
         self.mode = Mode::Pick(Picker {
             source: 0,
             target: 0,
-            scroll: 0,
+            preview: Preview::default(),
             input: Input::default(),
             at: 0,
             from: self.at(),
@@ -354,10 +356,7 @@ impl View {
                         picker.at = picker.at.min(n.saturating_sub(2));
                     }
                 }
-            } else if matches!(key.code, keys::PREVIEW_UP | keys::PREVIEW_DOWN) {
-                picker.scroll = picker
-                    .scroll
-                    .saturating_add_signed(if key.code == keys::PREVIEW_UP { -3 } else { 3 });
+            } else if picker.preview.scroll(key) {
                 return;
             } else if let Some(at) = palette::moved(key, Some(picker.at), n) {
                 picker.at = at;
@@ -365,7 +364,7 @@ impl View {
                 type_into(&mut picker.input, key);
                 picker.at = 0;
             }
-            picker.scroll = 0;
+            picker.preview.reset();
         }
         self.preview_template();
     }
@@ -373,7 +372,6 @@ impl View {
     pub fn draw_picker(&self, picker: &Picker, buf: &mut Buffer, area: Rect) {
         let found = self.found(picker);
         let templates = self.templates();
-        let wanted = 6;
         let day = if self.selection.is_some() {
             let days = self.selected_days();
             let dates = |i| self.report.date(i).format("%a %d").to_string();
@@ -426,8 +424,8 @@ impl View {
                 _ => None,
             }
         };
-        let extra = 2 * u16::from(note.is_some());
-        let inner = sheet::frame(buf, area, (&title, &keys), 22);
+        let extra = u16::from(note.is_some());
+        let inner = sheet::frame(buf, area, (&title, &keys), area.height.min(36));
         let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
         if inner.height < 3 + extra {
             return;
@@ -439,50 +437,20 @@ impl View {
         if let Some(note) = note {
             Paragraph::new(note).render(line(inner.bottom() - 1), buf);
         }
-        let preview = inner.height.saturating_sub(extra + 6).min(wanted);
-        let room = usize::from(inner.height - 2 - extra - preview);
-        if preview >= 2
-            && let Some(Some((_, event))) = found.get(picker.at)
-        {
-            let top = inner.bottom() - extra - preview;
-            let hard = clock(event.metrics.zones[2..].iter().sum());
+        let available = Rect {
+            height: inner.height - 2 - extra,
+            ..line(inner.y + 2)
+        };
+        let (room, preview) = Preview::split(available, found.len());
+        if let Some(Some((_, event))) = found.get(picker.at) {
             let starred = self
                 .collection
                 .favourites
                 .iter()
                 .any(|e| e.same_workout(event));
-            let star = if starred { "★" } else { "◇" };
-            let mut lines: Vec<_> = event
-                .description
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .collect();
-            if lines.is_empty() {
-                lines.push("No structured steps");
-            }
-            let start = picker
-                .scroll
-                .min(lines.len().saturating_sub(usize::from(preview - 1)));
-            let effort = if uses_power(&Script::parse(&event.description).steps()) {
-                String::from("Power · hard time unknown")
-            } else {
-                format!("{hard} hard")
-            };
-            let header = format!(
-                "{star} {} · {effort} · {}/{} lines",
-                event.name,
-                start + 1,
-                lines.len()
-            );
-            Paragraph::new(Line::styled(header, ORANGE)).render(line(top), buf);
-            for (i, l) in lines
-                .iter()
-                .skip(start)
-                .take(usize::from(preview - 1))
-                .enumerate()
-            {
-                Paragraph::new(*l).render(line(top + 1 + i as u16), buf);
-            }
+            picker
+                .preview
+                .workout(buf, preview, event, if starred { "★ " } else { "◇ " });
         }
         let top = (picker.at + 1).saturating_sub(room);
         let names = found
