@@ -30,14 +30,25 @@ const NO_PACE: &str = "No pace to adjust · i types one · E edits the text";
 
 /// A workout being edited. Every change goes into its text, so what the table doesn't show
 /// stays as it is.
+#[derive(Clone, Debug, PartialEq)]
+struct Group {
+    rows: std::ops::Range<usize>,
+    lines: std::ops::Range<usize>,
+    count: usize,
+    blocks: bool,
+}
+
 #[derive(Clone)]
 struct State {
+    group: Option<Group>,
+    script: Script,
     event: PlanEvent,
     origin: (String, Script),
     at: usize,
     pace: bool,
 }
 pub struct Editor {
+    group: Option<Group>,
     anchor: Option<usize>,
     register: Option<(bool, Vec<String>)>,
     pending_g: bool,
@@ -88,6 +99,7 @@ impl Editor {
     pub fn new(event: PlanEvent, from: At, fresh: bool) -> Option<Self> {
         let script = Script::parse(&event.description);
         let mut editor = Self {
+            group: None,
             anchor: None,
             register: None,
             pending_g: false,
@@ -117,6 +129,8 @@ impl Editor {
         let base = self.base;
         let mut undo = self.undo;
         undo.push(State {
+            group: self.group,
+            script: self.script,
             event: self.event,
             origin: self.origin,
             at: self.at,
@@ -151,6 +165,8 @@ impl Editor {
     }
     fn snapshot(&self) -> State {
         State {
+            group: self.group.clone(),
+            script: self.script.clone(),
             event: self.event.clone(),
             origin: self.origin.clone(),
             at: self.at,
@@ -162,7 +178,8 @@ impl Editor {
         self.count = 0;
         self.pending_g = false;
         self.event = state.event;
-        self.script = Script::parse(&self.event.description);
+        self.script = state.script;
+        self.group = state.group;
         self.origin = state.origin;
         self.at = state.at;
         self.pace = state.pace;
@@ -198,7 +215,12 @@ impl Editor {
             return Pressed::Stay;
         }
         let result = self.input(key, zones);
-        if !before.event.same(&self.event) {
+        if self.group.is_some() && self.expanded_count() > 2048 {
+            self.restore(before);
+            self.notice = Some("Set exceeds 2048 steps · reduce the count".into());
+            return Pressed::Stay;
+        }
+        if !before.event.same(&self.event) || before.group != self.group {
             self.undo.push(before);
             self.redo.clear();
         }
@@ -237,6 +259,26 @@ impl Editor {
             _ if control => {}
             KeyCode::Esc if self.anchor.take().is_some() || n > 0 || gg => return Pressed::Stay,
             KeyCode::Esc | KeyCode::Char('q') => return Pressed::Drop,
+            KeyCode::Char('f') if self.group.is_some() => {
+                self.script = Script::parse(&self.event.description);
+                self.group = None;
+                self.origin = (self.event.name.clone(), self.script.clone());
+                self.anchor = None;
+            }
+            KeyCode::Char(c @ ('[' | ']')) if self.group.is_some() => {
+                let group = self.group.as_mut().unwrap();
+                group.count = if c == '[' {
+                    group.count.saturating_sub(1).max(2)
+                } else {
+                    (group.count + 1).min(99)
+                };
+            }
+            KeyCode::Char('d' | 'y' | 'p' | 'r' | 'a' | 'A' | 'J' | 'K' | 'v')
+                if self.group.is_some() =>
+            {
+                self.notice =
+                    Some("Linked set · f expands copies before structural edits · u undo".into());
+            }
             KeyCode::Char('v') => {
                 if self.anchor.take().is_none() {
                     self.anchor = Some(self.at)
@@ -286,14 +328,30 @@ impl Editor {
     fn update(&mut self, zones: &Zones) {
         self.at = self.at.min(self.rows().len() - 1);
         self.anchor = self.anchor.map(|i| i.min(self.rows().len() - 1));
-        let text = self.script.text();
+        if self.group.is_some() && self.expanded_count() > 2048 {
+            return;
+        }
+        let text = self.expanded_text();
         let event = if text == self.base.description {
             self.base.clone()
         } else {
             self.base.with_text(text, zones)
         };
+        let mut name = follow(&self.origin.0, &self.origin.1, &self.script);
+        if let Some(g) = &self.group
+            && g.blocks
+            && let Row::Reps(b) = self.rows()[g.rows.start]
+        {
+            let count = format!("{}x", self.script.blocks[b].count());
+            if let Some((at, _)) = name.match_indices(&count).find(|(i, _)| {
+                (*i == 0 || name[..*i].ends_with(char::is_whitespace))
+                    && name[*i + count.len()..].starts_with(|c: char| c.is_ascii_digit())
+            }) {
+                name.insert_str(at, &format!("{}x ", g.count));
+            }
+        }
         self.event = PlanEvent {
-            name: follow(&self.origin.0, &self.origin.1, &self.script),
+            name,
             start: self.event.start,
             ..event
         };
@@ -421,9 +479,93 @@ impl Editor {
         }
         self.anchor = None;
     }
+    fn expanded_count(&self) -> usize {
+        let mut row = 0;
+        let mut total = 0;
+        for block in &self.script.blocks {
+            let header = row;
+            row += usize::from(block.reps.is_some());
+            for _ in &block.steps {
+                let times = self
+                    .group
+                    .as_ref()
+                    .filter(|g| g.rows.contains(&row) || g.rows.contains(&header))
+                    .map_or(1, |g| g.count);
+                total += times * block.count() as usize;
+                row += 1;
+            }
+        }
+        total
+    }
+
+    fn expanded_text(&self) -> String {
+        let Some(g) = &self.group else {
+            return self.script.text();
+        };
+        let mut lines = self.script.lines.clone();
+        let body = lines[g.lines.clone()].join("\n");
+        let copies = vec![body; g.count].join(if g.blocks { "\n\n" } else { "\n" });
+        lines.splice(g.lines.clone(), [copies]);
+        lines.join("\n")
+    }
+
+    // Intervals accepts flat repeats. Keep a linked selection here and
+    // expand copies for metrics, text editing and the calendar.
+    fn nested(&self, count: usize) -> Option<Group> {
+        let rows = *self.range().start()..*self.range().end() + 1;
+        let table = self.rows();
+        let blocks = &self.script.blocks;
+        let first = table[rows.start];
+        let last = table[rows.end - 1];
+        if let (Row::Step(b, _), Row::Step(c, _)) = (first, last)
+            && b == c
+            && blocks[b].reps.is_some()
+        {
+            let (_, lines) = self.selected_lines()?;
+            return Some(Group {
+                rows,
+                lines,
+                count,
+                blocks: false,
+            });
+        }
+        let b = match first {
+            Row::Reps(b) => b,
+            Row::Step(b, 0) if blocks[b].reps.is_none() => b,
+            _ => return None,
+        };
+        let c = match last {
+            Row::Reps(c) => c,
+            Row::Step(c, j) if j + 1 == blocks[c].steps.len() => c,
+            _ => return None,
+        };
+        if !blocks[b..=c].iter().any(|b| b.reps.is_some()) {
+            return None;
+        }
+        let end = rows.end
+            + if matches!(last, Row::Reps(_)) {
+                blocks[c].steps.len()
+            } else {
+                0
+            };
+        Some(Group {
+            rows: rows.start..end,
+            lines: blocks[b].lines.start..blocks[c].lines.end,
+            count,
+            blocks: true,
+        })
+    }
+
     fn group(&mut self, count: u32) {
+        if let Some(group) = self.nested(count as usize) {
+            self.at = group.rows.start;
+            self.group = Some(group);
+            self.anchor = None;
+            return;
+        }
         let Some((false, range)) = self.selected_lines() else {
-            self.notice = Some("Select consecutive steps without headings".into());
+            self.notice =
+                Some("Select steps in one repeat, or whole blocks from their heading".into());
             return;
         };
         let Row::Step(b, _) = self.rows()[*self.range().start()] else {
@@ -585,7 +727,7 @@ impl Editor {
         let (Row::Reps(b) | Row::Step(b, _)) = self.row();
         let block = &self.script.blocks[b];
         if block.reps.is_some() {
-            self.notice = Some("This repeats already".into());
+            self.notice = Some("v selects a set · 3r repeats the selection three times".into());
         } else if let [piece] = &block.steps[..]
             && piece.role == Role::Steady
         {
@@ -652,7 +794,11 @@ impl Editor {
                     ),
                     bold,
                 ),
-                Span::raw("hjkl · +/- adjust · i type · v select · r repeat · ? help"),
+                Span::raw(if self.group.is_some() {
+                    "[ ] set count · f expand · Enter keep expanded"
+                } else {
+                    "hjkl · +/- adjust · i type · v select · r repeat · ? help"
+                }),
             ],
         }
     }
@@ -692,6 +838,27 @@ impl Editor {
                 }
                 lit = 1 + usize::from(self.pace);
             }
+            if i == self.at {
+                light(&mut text, lit);
+            }
+            if let Some(g) = &self.group
+                && g.rows.contains(&i)
+            {
+                let marker = if i == g.rows.start {
+                    format!("{}x ", g.count)
+                } else if i + 1 == g.rows.end {
+                    " ╰ ".into()
+                } else {
+                    " │ ".into()
+                };
+                if step.reps.is_none() {
+                    let width = text.spans[0].width().saturating_sub(marker.chars().count());
+                    text.spans[0].content =
+                        format!("{:<width$}", text.spans[0].content.trim_end()).into();
+                }
+                text.spans
+                    .insert(0, Span::styled(marker, Style::new().fg(ACCENT).bold()));
+            }
             let indent = 2 * u16::from(step.depth);
             let place = line(y);
             let place = Rect {
@@ -704,7 +871,6 @@ impl Editor {
             }
             if i == self.at {
                 buf[(inner.x, y)].set_symbol("▶").set_fg(ACCENT);
-                light(&mut text, lit);
             }
             Paragraph::new(text).render(place, buf);
         }
@@ -723,8 +889,18 @@ impl Editor {
         let mut x = area.x;
         let mut index = 0;
         let mut row = 0;
-        for block in &self.script.blocks {
-            let header = block.reps.is_some() && self.range().contains(&row);
+        let mut source: Vec<_> = (0..self.rows().len()).collect();
+        let expanded;
+        let script = if let Some(g) = &self.group {
+            let copy = source[g.rows.clone()].repeat(g.count);
+            source.splice(g.rows.clone(), copy);
+            expanded = Script::parse(&self.event.description);
+            &expanded
+        } else {
+            &self.script
+        };
+        for block in &script.blocks {
+            let header = block.reps.is_some() && self.range().contains(&source[row]);
             row += usize::from(block.reps.is_some());
             for _ in 0..block.count() {
                 for step in 0..block.steps.len() {
@@ -741,7 +917,7 @@ impl Editor {
                     };
                     let rect = Rect::new(x, area.y, end.saturating_sub(x), area.height);
                     profile(buf, rect, std::slice::from_ref(seg));
-                    if header || self.range().contains(&(row + step)) {
+                    if header || self.range().contains(&source[row + step]) {
                         buf.set_style(rect, Style::new().bg(TINT));
                         if x < end && area.y > 0 {
                             buf[(x + (end - x) / 2, area.y)]
@@ -930,6 +1106,38 @@ mod tests {
         assert_eq!(e.script.blocks[0].count(), 99);
         press(&mut e, "i<<100\n");
         assert!(e.typing.is_some());
+    }
+    #[test]
+    fn nested_sets_link_edits_until_expanded() {
+        let mut e = editor(
+            "Sets 2x1m",
+            "2x\n- 1m 90% Pace\n- 30s 55% Pace\n\n- 2m 65% Pace",
+        );
+        press(&mut e, "vG3r");
+        assert_eq!(e.event.name, "Sets 3x 2x1m");
+        assert_eq!(e.event.metrics.secs, 900.);
+        assert_eq!(e.event.description.matches("2x").count(), 3);
+        assert_eq!(Script::parse(&e.event.description).problem(""), None);
+        press(&mut e, "[+");
+        assert_eq!(e.event.metrics.secs, 780.);
+        assert_eq!(e.event.description.matches("3x").count(), 2);
+        press(&mut e, "f");
+        assert!(e.group.is_none());
+        assert_eq!(e.rows().len(), 8);
+        press(&mut e, "u");
+        assert!(e.group.is_some());
+        press(&mut e, "uuu");
+        assert!(e.group.is_none());
+        press(&mut e, "ggjv3r");
+        assert_eq!(e.event.metrics.secs, 540.);
+        assert_eq!(e.event.description.matches("- 1m").count(), 3);
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        e.draw(&zones(), &mut buf, area);
+        assert!(crate::ui::text(&buf, false).contains("3x"));
+        let mut e = editor("Limits", "99x\n- 1m 90% Pace\n- 1m 70% Pace");
+        press(&mut e, "v99r");
+        assert!(e.group.is_none() && e.notice.is_some());
     }
     #[test]
     fn blocks_and_numeric_edits() {
