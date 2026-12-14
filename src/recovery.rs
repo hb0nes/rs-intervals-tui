@@ -13,13 +13,7 @@ pub struct Checkpoint {
 }
 impl Checkpoint {
     pub fn open(dir: PathBuf, athlete: &str) -> io::Result<(Self, Draft)> {
-        if athlete.is_empty()
-            || !athlete
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err(io::Error::other("missing athlete ID"));
-        }
+        crate::journal::check_athlete(athlete)?;
         fs::create_dir_all(&dir)?;
         let path = dir.join(format!("draft-{athlete}.json"));
         let lock = File::options()

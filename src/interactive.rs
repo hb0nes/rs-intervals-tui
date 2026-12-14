@@ -775,6 +775,7 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
         });
     }
     let Some(job) = view.job.take() else { return };
+    let athlete = view.base.athlete.clone();
     let zones = view.base.zones.clone();
     let (api, sender) = (api.clone(), sender.clone());
     thread::spawn(move || {
@@ -791,7 +792,9 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
                     let _ = sender.send(Message::Progress(done));
                 });
                 let sent = outcome.sent.iter().map(|(_, c)| c.clone()).collect();
-                let journal = write_journal(sent).err().map(|err| err.to_string());
+                let journal = write_journal(&athlete, sent)
+                    .err()
+                    .map(|err| err.to_string());
                 Message::Sent(Sent { outcome, journal })
             }
         };
@@ -799,13 +802,16 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
     });
 }
 
-fn write_journal(changes: Vec<Change>) -> io::Result<()> {
+fn write_journal(athlete: &str, changes: Vec<Change>) -> io::Result<()> {
     if changes.is_empty() {
         return Ok(());
     }
     let path = journal::path().ok_or_else(|| io::Error::other("no HOME"))?;
     let at = Local::now();
-    journal::append(&path, journal::Entry { at, changes })
+    journal::append(
+        &journal::for_athlete(&path, athlete)?,
+        journal::Entry { at, changes },
+    )
 }
 
 pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
@@ -858,6 +864,9 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
             while let Ok(message) = receiver.try_recv() {
                 dirty = true;
                 match message {
+                    Message::Refreshed(Ok(fresh)) if fresh.athlete != view.base.athlete => {
+                        view.refresh = Refresh::Failed("Athlete changed · reopen intervals".into());
+                    }
                     Message::Refreshed(Ok(fresh)) => {
                         if !matches!(view.mode, Mode::Normal) || view.refresh != Refresh::Running {
                             view.refresh = Refresh::Requested;
@@ -1253,6 +1262,26 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn revert_refuses_to_replace_unsent_edits() {
+        let mut v = big_week();
+        type_keys(&mut v, "\nle+\n");
+        let change = v.draft.changes.values().next().unwrap().clone();
+        let at = Local::now();
+        v.mode = Mode::Reverts(
+            vec![journal::Entry {
+                at,
+                changes: vec![Change {
+                    base: None,
+                    now: change.base,
+                }],
+            }],
+            0,
+        );
+        type_keys(&mut v, "\n");
+        assert!(v.draft.changes.values().next().unwrap().now.is_some());
+        assert!(footer(&v).contains("unsent edits"));
+    }
     #[test]
     fn uppercase_paste_adds_a_separate_workout() {
         let mut v = big_week();

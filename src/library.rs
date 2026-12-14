@@ -84,13 +84,7 @@ pub struct Collection {
 }
 impl Collection {
     fn path(athlete: &str) -> io::Result<PathBuf> {
-        if athlete.is_empty()
-            || !athlete
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err(io::Error::other("missing athlete ID"));
-        }
+        crate::journal::check_athlete(athlete)?;
         let path = crate::journal::path().ok_or_else(|| io::Error::other("no state folder"))?;
         Ok(path.with_file_name(format!("templates-{athlete}.json")))
     }

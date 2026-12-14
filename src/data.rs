@@ -574,7 +574,6 @@ struct Wellness {
 
 #[derive(Deserialize)]
 struct Athlete {
-    #[serde(default)]
     id: String,
     #[serde(rename = "sportSettings", default)]
     sports: Vec<Sport>,
@@ -635,6 +634,7 @@ impl Report {
         let last = first + Days::new(report.days.len() as u64 - 1);
         let dates = format!("oldest={first}&newest={last}");
         let athlete: Athlete = api.get("athlete/0")?;
+        crate::journal::check_athlete(&athlete.id)?;
         report.athlete = athlete.id;
         if let Some(run) = athlete
             .sports

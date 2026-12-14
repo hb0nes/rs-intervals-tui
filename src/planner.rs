@@ -721,7 +721,9 @@ impl View {
             Action::SendQuit => self.review(true),
             Action::Quit => return self.quit(),
             Action::QuitNow => return false,
-            Action::Revert => match journal::path().map(|path| journal::read(&path)) {
+            Action::Revert => match journal::path()
+                .map(|path| journal::history(&path, &self.base.athlete, &self.base.events))
+            {
                 Some(Ok(entries)) if !entries.is_empty() => {
                     self.mode = Mode::Reverts(entries.into_iter().rev().collect(), 0);
                 }
@@ -933,6 +935,15 @@ impl View {
     /// Loads the reversal of an earlier send as a draft, which then goes through the same
     /// review and conflict check as any other.
     fn revert(&mut self, entry: Entry) {
+        if entry
+            .changes
+            .iter()
+            .filter_map(|c| c.now.as_ref())
+            .any(|e| self.draft.changes.contains_key(&e.key))
+        {
+            self.notice = Some("Revert overlaps unsent edits · send or undo them first".into());
+            return;
+        }
         let mut after: Vec<PlanEvent> = Vec::new();
         let mut edits: Vec<Edit> = Vec::new();
         let mut days = Vec::new();
@@ -968,6 +979,7 @@ impl View {
             let first = days.into_iter().min();
             if let Some(day) = first.and_then(|date| self.report.day_index(date)) {
                 self.go(day);
+                self.show();
             }
             self.notice = Some("Loaded as a draft · :w sends it · u drops it".into());
         }
