@@ -17,6 +17,7 @@ use crate::{
     draft::{At, Changes, Edit, Mark},
     interactive::{Refresh, Reveal, View},
     journal::{self, Entry},
+    library::{Picker, Save, Saving},
     operations::{self, Kind, OtherWeek, Proposal},
     palette::{self, Action, Palette},
     sheet::{self, Conflicts, Row},
@@ -40,6 +41,10 @@ pub enum Mode {
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
     Carry(Carry),
+    /// A template for a new workout.
+    Pick(Picker),
+    /// To the library.
+    Save(Box<Save>),
     Steps(Box<Editor>),
     /// Text from the editor that can't be read, and why.
     Broken(Box<Writing>, String),
@@ -111,6 +116,7 @@ enum Check {
 pub enum Job {
     Check(Changes),
     Send(Changes),
+    Save(Box<Saving>),
 }
 
 /// The outcome of a send, and why the journal could not be written, if it couldn't.
@@ -207,7 +213,8 @@ impl View {
             '>' => self.scale(110),
             'E' if self.focus == DAYS => self.edit_text(),
             'e' if self.focus == DAYS => self.edit_steps(),
-            'o' if self.focus == DAYS => self.start_new(),
+            'o' if self.focus == DAYS => self.pick_template(),
+            'S' if self.focus == DAYS => self.save_template(),
             '.' => match self.last {
                 Some(Repeat::Delete) => self.delete(),
                 Some(Repeat::Paste) => self.paste(),
@@ -263,6 +270,8 @@ impl View {
             },
             Mode::Propose(_) => self.press_proposal(key),
             Mode::Week(_) => self.press_week(key),
+            Mode::Pick(_) => self.press_picker(key),
+            Mode::Save(_) => self.press_save(key),
             Mode::Review(_) => self.press_review(key, stop),
             Mode::Reverts(entries, at) => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => *at = (*at + 1).min(entries.len() - 1),
@@ -348,8 +357,7 @@ impl View {
     }
 
     /// Opens the step editor on a workout of one easy step, on the cursor's day.
-    fn start_new(&mut self) {
-        self.selection = None;
+    pub fn start_empty(&mut self) {
         let from = self.at();
         let event = PlanEvent {
             key: PlanKey::New(Uuid::new_v4()),
@@ -374,14 +382,14 @@ impl View {
     }
 
     /// The same, with the cursor on the first of them.
-    fn preview(&mut self, edits: Vec<Edit>) {
+    pub fn preview(&mut self, edits: Vec<Edit>) {
         let first = edits[0].0;
         self.show_draft(edits);
         self.seek(first);
     }
 
     /// Takes an edited workout into the draft.
-    fn keep(&mut self, event: PlanEvent) {
+    pub fn keep(&mut self, event: PlanEvent) {
         let key = event.key;
         self.edit(vec![(key, Some(event))]);
         self.redraft();
@@ -631,7 +639,7 @@ impl View {
         }
     }
 
-    fn return_to(&mut self, at: At) {
+    pub fn return_to(&mut self, at: At) {
         if let Some(day) = self.report.day_index(at.date) {
             (self.day, self.pair) = (day, at.pair);
         }
@@ -642,7 +650,7 @@ impl View {
     /// Runs an operation from the palette; false ends the program.
     fn run(&mut self, action: Action) -> bool {
         match action {
-            Action::New => self.start_new(),
+            Action::New => self.pick_template(),
             Action::Steps => self.edit_steps(),
             Action::Text => self.edit_text(),
             Action::Rename => {
@@ -657,6 +665,7 @@ impl View {
             Action::CopyTo => self.pick_week(true),
             Action::Move => self.pick_up(),
             Action::Delete => self.delete(),
+            Action::Save => self.save_template(),
             Action::Send => self.review(false),
             Action::SendQuit if self.draft.changes.is_empty() => return false,
             Action::SendQuit => self.review(true),
@@ -874,7 +883,7 @@ impl View {
         self.selection = None;
     }
 
-    fn at(&self) -> At {
+    pub fn at(&self) -> At {
         At {
             date: self.report.date(self.day),
             pair: self.pair,
@@ -1020,6 +1029,8 @@ impl View {
             Mode::Command(palette) => palette.draw(buf, area),
             Mode::Propose(proposal) => self.draw_proposal(proposal, buf, area),
             Mode::Week(pick) => self.draw_weeks(pick, buf, area),
+            Mode::Pick(picker) => self.draw_picker(picker, buf, area),
+            Mode::Save(save) => self.draw_save(save, buf, area),
             Mode::Steps(editor) => editor.draw(&self.base.zones, buf, area),
             Mode::Reverts(entries, at) => {
                 let rows: Vec<Row> = entries

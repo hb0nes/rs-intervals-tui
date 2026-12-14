@@ -25,6 +25,7 @@ use crate::{
     detail::{self, Cursor, Load},
     draft::{Change, Draft},
     external, journal,
+    library::Folder,
     planner::{Job, Mode, Register, Repeat, Selection, Sent, Writing, letter},
     settings::Settings,
     sheet::Conflicts,
@@ -74,6 +75,11 @@ pub struct View {
     /// What `.` repeats.
     pub last: Option<Repeat>,
     pub mode: Mode,
+    /// The workout library, once it is here, and how fetching it goes.
+    pub library: Option<Vec<Folder>>,
+    pub fetch: Refresh,
+    /// The library folder saved to last.
+    pub folder: Option<String>,
     /// Waiting for the event loop to start it.
     pub job: Option<Job>,
     /// Waiting for the event loop to open the editor.
@@ -116,6 +122,9 @@ impl View {
             register: None,
             last: None,
             mode: Mode::Normal,
+            library: None,
+            fetch: Refresh::Requested,
+            folder: None,
             job: None,
             writing: None,
         }
@@ -474,7 +483,7 @@ impl View {
             let keys = match self.focus {
                 0 => "j/k weeks · Enter days · y yank · d delete · p paste · < > scale · V select",
                 DAYS => {
-                    "hjkl workouts · H/L weeks · Enter open · o new · e edit · E as text · y yank · d delete · p paste · m move · < > scale · v/V select"
+                    "hjkl workouts · H/L weeks · Enter open · o new · e edit · E as text · y yank · d delete · p paste · m move · < > scale · S save · v/V select"
                 }
                 2 | 3 => "h/l weeks · Enter zoom",
                 _ => "h/l days · H/L weeks · Enter zoom",
@@ -632,6 +641,8 @@ enum Message {
     Checked(Result<Conflicts, String>),
     Progress(usize),
     Sent(Sent),
+    Library(Result<Vec<Folder>, String>),
+    Saved(Result<(), String>),
 }
 
 /// Starts the work the view asked for.
@@ -645,6 +656,15 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
             let _ = sender.send(Message::Refreshed(result.map_err(|err| format!("{err:#}"))));
         });
     }
+    if view.fetch == Refresh::Requested {
+        view.fetch = Refresh::Running;
+        let zones = view.base.zones.clone();
+        let (api, sender) = (api.clone(), sender.clone());
+        thread::spawn(move || {
+            let result = api.library(&zones).map_err(|err| format!("{err:#}"));
+            let _ = sender.send(Message::Library(result));
+        });
+    }
     let Some(job) = view.job.take() else { return };
     let zones = view.base.zones.clone();
     let (api, sender) = (api.clone(), sender.clone());
@@ -653,6 +673,9 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
             Job::Check(changes) => {
                 let result = api.conflicts(&changes, &zones);
                 Message::Checked(result.map_err(|err| format!("{err:#}")))
+            }
+            Job::Save(saving) => {
+                Message::Saved(api.save(&saving).map_err(|err| format!("{err:#}")))
             }
             Job::Send(changes) => {
                 let outcome = api.send(&changes, &zones, |done| {
@@ -710,6 +733,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                             view.refresh = Refresh::Idle;
                         }
                         view.replace(fresh);
+                        view.fetch = Refresh::Requested;
                         streams.clear();
                     }
                     Message::Refreshed(Err(err)) => view.refresh = Refresh::Failed(err),
@@ -718,6 +742,8 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     }
                     Message::Checked(result) => view.checked(result),
                     Message::Progress(done) => view.progress(done),
+                    Message::Library(result) => view.shelve(result),
+                    Message::Saved(result) => view.saved(result),
                     Message::Sent(sent) => {
                         if !view.sent(sent) {
                             return Ok(());
@@ -876,6 +902,13 @@ mod tests {
         let mut view = View::new(report, Settings::default());
         (view.focus, view.day) = (DAYS, 32);
         view
+    }
+
+    /// What is open over the dashboard.
+    fn draw(view: &View) -> String {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 40));
+        view.draw_mode(&mut buf, Rect::new(0, 0, 80, 40));
+        ui::text(&buf, false)
     }
 
     fn footer(view: &View) -> String {
@@ -1230,12 +1263,12 @@ mod tests {
     fn a_new_workout_is_built_in_the_step_editor_and_previewed_behind_it() {
         let mut view = drafting();
         view.go(35);
-        type_keys(&mut view, "o");
+        type_keys(&mut view, "o\n");
         assert_eq!(plans(&view).last().unwrap(), &(35, "Easy 30m".into()));
         assert!(view.draft.changes.is_empty(), "only a preview so far");
         type_keys(&mut view, "\x1b");
         assert_eq!(plans(&view).len(), 3);
-        type_keys(&mut view, "o+++++");
+        type_keys(&mut view, "o\n+++++");
         assert_eq!(view.report.weeks[5].plan.hours, 35.0 / 60.0);
         type_keys(&mut view, "E");
         let writing = view.writing.take().unwrap();
@@ -1263,6 +1296,96 @@ mod tests {
         view.go(33);
         type_keys(&mut view, "e");
         assert!(footer(&view).contains("No steps here"));
+    }
+
+    #[test]
+    fn a_template_is_previewed_and_added_next_to_what_is_there() {
+        let mut view = drafting();
+        view.go(33);
+        type_keys(&mut view, "o");
+        let shown = |view: &View| draw(view);
+        assert!(shown(&view).contains("Loading your library"));
+        view.shelve(Ok(crate::library::tests::library()));
+        let list = shown(&view);
+        for text in [
+            "Easy 45m", "Singles", "Hills", "power", "Long", "Sherman", "Empty",
+        ] {
+            assert!(list.contains(text), "{text} in {list}");
+        }
+        let names = |view: &View| -> Vec<String> {
+            let day = &view.report.calendar[33];
+            day.plans.iter().map(|p| p.session.name.clone()).collect()
+        };
+        assert_eq!(names(&view), ["Sub-T 4x6m", "Easy 45m"], "previewed");
+        type_keys(&mut view, "sherlong");
+        assert_eq!(names(&view), ["Sub-T 4x6m"], "nothing by that name");
+        type_keys(&mut view, "\x1b");
+        assert_eq!(names(&view), ["Sub-T 4x6m"]);
+        assert!(view.draft.changes.is_empty());
+        type_keys(&mut view, "olong\n");
+        assert_eq!(names(&view), ["Sub-T 4x6m", "Long"]);
+        assert_eq!(view.draft.changes.len(), 1);
+        let pair = view.report.calendar[33].pairs()[view.pair].1;
+        assert_eq!(pair, Some(1), "the cursor is on it");
+        type_keys(&mut view, "u");
+        assert!(view.draft.changes.is_empty());
+        type_keys(&mut view, "oempty\n++\n");
+        assert_eq!(names(&view), ["Sub-T 4x6m", "Easy 32m"]);
+    }
+
+    #[test]
+    fn saving_asks_for_a_name_a_folder_and_whether_to_replace() {
+        use crate::library::Place;
+        let mut view = drafting();
+        view.shelve(Ok(crate::library::tests::library()));
+        let place = |view: &mut View| match view.job.take() {
+            Some(Job::Save(saving)) => Some((saving.event.name, saving.place)),
+            _ => None,
+        };
+        // One that has been run can be saved too.
+        type_keys(&mut view, "S 2\nj\n");
+        assert_eq!(
+            place(&mut view),
+            Some(("Easy 50m 2".into(), Place::Folder(8)))
+        );
+        type_keys(&mut view, "\x1b");
+        assert!(matches!(view.mode, Mode::Save(_)), "waits for the answer");
+        view.saved(Err("Couldn't reach Intervals.icu".into()));
+        assert!(draw(&view).contains("Couldn't reach"));
+        type_keys(&mut view, "\n");
+        assert!(place(&mut view).is_some(), "tried again");
+        view.saved(Ok(()));
+        assert!(footer(&view).contains("Saved Easy 50m 2 to Workouts"));
+
+        let rename = |view: &mut View, name: &str| {
+            type_keys(view, "S");
+            (0..10).for_each(|_| view.press(key(KeyCode::Backspace)).then_some(()).unwrap());
+            type_keys(view, name);
+        };
+        rename(&mut view, "Hills\n\n");
+        assert_eq!(
+            place(&mut view),
+            None,
+            "starts on the last folder, and asks"
+        );
+        assert!(draw(&view).contains("Workouts already has Hills"));
+        type_keys(&mut view, "k");
+        assert_eq!(place(&mut view).unwrap().1, Place::Folder(8));
+        view.saved(Ok(()));
+        rename(&mut view, "Hills\n\nr");
+        assert_eq!(place(&mut view).unwrap().1, Place::Over(2));
+        view.saved(Ok(()));
+        type_keys(&mut view, "S\nj\nMine\n");
+        assert_eq!(place(&mut view).unwrap().1, Place::NewFolder("Mine".into()));
+        view.saved(Ok(()));
+        assert!(footer(&view).contains("to Mine"));
+        type_keys(&mut view, "S\nk\nSingles\n");
+        assert_eq!(
+            place(&mut view).unwrap().1,
+            Place::Folder(7),
+            "a folder that exists is not made again"
+        );
+        assert!(view.draft.changes.is_empty(), "the calendar is left alone");
     }
 
     #[test]

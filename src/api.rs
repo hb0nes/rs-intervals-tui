@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use ureq::http::{Request, StatusCode};
 
 use crate::{
-    data::{Workout, Zones},
+    data::{EXTRA, Workout, Zones},
     draft::{Change, Changes},
+    library::{Folder, Place, RawFolder, Saving},
     workout::{PlanEvent, PlanKey},
 };
 
@@ -153,6 +154,41 @@ impl Api {
         Ok(out)
     }
 
+    pub fn library(&self, zones: &Zones) -> Result<Vec<Folder>> {
+        let folders: Vec<RawFolder> = self.get("athlete/0/folders")?;
+        Ok(folders
+            .into_iter()
+            .map(|f| Folder::read(f, zones))
+            .collect())
+    }
+
+    /// Saves a workout as a template in the library.
+    pub fn save(&self, saving: &Saving) -> Result<()> {
+        let mut body = fields(&saving.event);
+        let folder = match &saving.place {
+            Place::Over(id) => {
+                for field in EXTRA {
+                    // What the old one had and this one hasn't goes.
+                    if body.get(field).is_none() {
+                        body[field] = Value::Null;
+                    }
+                }
+                let path = format!("athlete/0/workouts/{id}");
+                return self.json("PUT", &path, Some(&body)).map(|_: Value| ());
+            }
+            Place::Folder(id) => *id,
+            Place::NewFolder(name) => {
+                let folder = json!({"type": "FOLDER", "name": name});
+                let made: Value = self.json("POST", "athlete/0/folders", Some(&folder))?;
+                let id = made.get("id").and_then(Value::as_i64);
+                id.context("Intervals.icu made a folder without an id")?
+            }
+        };
+        body["folder_id"] = json!(folder);
+        self.json("POST", "athlete/0/workouts", Some(&body))
+            .map(|_: Value| ())
+    }
+
     fn event(&self, key: PlanKey, zones: &Zones) -> Result<Option<PlanEvent>> {
         let PlanKey::Sent(id) = key else {
             return Ok(None);
@@ -246,16 +282,22 @@ fn time(event: &PlanEvent) -> String {
 }
 
 fn create(key: &PlanKey, event: &PlanEvent) -> Value {
-    let mut body = json!({
-        "category": "WORKOUT",
-        "type": event.sport,
-        "name": event.name,
-        "description": event.description,
-        "start_date_local": time(event),
-    });
+    let mut body = fields(event);
+    body["category"] = json!("WORKOUT");
+    body["start_date_local"] = json!(time(event));
     if let PlanKey::New(id) = key {
         body["external_id"] = json!(id);
     }
+    body
+}
+
+/// What a workout is, on the calendar or in the library.
+fn fields(event: &PlanEvent) -> Value {
+    let mut body = json!({
+        "type": event.sport,
+        "name": event.name,
+        "description": event.description,
+    });
     // Without steps the server has nothing to work these out from.
     let m = &event.metrics;
     if m.steps.is_empty() {
@@ -384,6 +426,45 @@ pub(crate) mod tests {
             (PlanKey::New(id), change(None, Some(event(0, 7, "Copy")))),
         ]);
         (changes, id)
+    }
+
+    #[test]
+    fn templates_are_saved_in_a_folder_a_new_one_or_over_another() {
+        let (api, log) = stub(|request, _| match request {
+            "POST folders" => (200, json!({"id": 12})),
+            _ => (200, json!({"id": 1})),
+        });
+        let save = |place| {
+            let mut event = event(5, 4, "Easy");
+            event.extra.insert("color".into(), json!("red"));
+            api.save(&Saving { event, place }).unwrap();
+        };
+        save(Place::Folder(7));
+        save(Place::NewFolder("Mine".into()));
+        save(Place::Over(3));
+        let log = log.lock().unwrap();
+        let asked: Vec<&str> = log.iter().map(|(request, _)| request.as_str()).collect();
+        assert_eq!(
+            asked,
+            [
+                "POST workouts",
+                "POST folders",
+                "POST workouts",
+                "PUT workouts/3"
+            ]
+        );
+        let body = &log[0].1;
+        assert_eq!(
+            (&body["folder_id"], &body["color"]),
+            (&json!(7), &json!("red"))
+        );
+        let dated = body.get("start_date_local").or(body.get("category"));
+        assert_eq!(dated, None, "a template has no day");
+        assert_eq!(log[1].1, json!({"type": "FOLDER", "name": "Mine"}));
+        assert_eq!(log[2].1["folder_id"], 12);
+        let body = &log[3].1;
+        assert_eq!(body.get("folder_id"), None, "it stays where it is");
+        assert_eq!(body.get("tags"), Some(&Value::Null));
     }
 
     #[test]

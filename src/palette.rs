@@ -1,7 +1,7 @@
 //! The `:` line: vim's commands, and every operation by name.
 
 use nucleo_matcher::{
-    Config, Matcher,
+    Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use ratatui::{
@@ -32,6 +32,7 @@ pub enum Action {
     CopyTo,
     Move,
     Delete,
+    Save,
     Send,
     SendQuit,
     Revert,
@@ -65,7 +66,7 @@ const fn op(name: &'static str, keys: &'static str, needs: Needs, action: Action
     }
 }
 
-const OPERATIONS: [Operation; 15] = [
+const OPERATIONS: [Operation; 16] = [
     op("new workout", "o", Needs::Workout, Action::New),
     op("edit steps", "e", Needs::Workout, Action::Steps),
     op("edit as text", "E", Needs::Workout, Action::Text),
@@ -76,6 +77,7 @@ const OPERATIONS: [Operation; 15] = [
     op("copy to week", "", Needs::Plan, Action::CopyTo),
     op("move", "m", Needs::Plan, Action::Move),
     op("delete", "d", Needs::Plan, Action::Delete),
+    op("save to library", "S", Needs::Workout, Action::Save),
     op(
         "send to Intervals.icu",
         ":w  W",
@@ -97,6 +99,39 @@ const OPERATIONS: [Operation; 15] = [
         Action::QuitNow,
     ),
 ];
+
+/// Which of the names match what was typed, best first.
+pub fn find(text: &str, names: impl Iterator<Item = String>) -> Vec<usize> {
+    let pattern = Pattern::parse(text.trim(), CaseMatching::Ignore, Normalization::Smart);
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut chars = Vec::new();
+    let score = |(i, name): (usize, String)| {
+        let score = pattern.score(Utf32Str::new(&name, &mut chars), &mut matcher)?;
+        Some((std::cmp::Reverse(score), i))
+    };
+    let mut found: Vec<_> = names.enumerate().filter_map(score).collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Where a key moves the cursor in a list of `n`, around its ends. `None` for other keys.
+pub fn moved(key: KeyEvent, at: Option<usize>, n: usize) -> Option<usize> {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let down = match key.code {
+        KeyCode::Down | KeyCode::Tab => true,
+        KeyCode::Up | KeyCode::BackTab => false,
+        KeyCode::Char('n') if control => true,
+        KeyCode::Char('p') if control => false,
+        _ => return None,
+    };
+    let last = n.saturating_sub(1);
+    Some(match at {
+        Some(at) if down && at < last => at + 1,
+        Some(at) if !down && at > 0 => at - 1,
+        _ if down => 0,
+        _ => last,
+    })
+}
 
 pub struct Palette {
     input: Input,
@@ -128,29 +163,23 @@ impl Palette {
     }
 
     fn matches(&self) -> Vec<&'static Operation> {
-        let text = self.input.value().trim();
-        if text.is_empty() {
-            return self.list.clone();
-        }
-        let pattern = Pattern::parse(text, CaseMatching::Ignore, Normalization::Smart);
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let found = pattern.match_list(self.list.iter().map(|o| o.name), &mut matcher);
-        let named = |name: &str| self.list.iter().copied().find(|o| o.name == name);
-        found.into_iter().filter_map(|(n, _)| named(n)).collect()
+        let names = self.list.iter().map(|o| o.name.to_string());
+        let found = find(self.input.value(), names);
+        found.into_iter().map(|i| self.list[i]).collect()
     }
 
     pub fn press(&mut self, key: KeyEvent) -> Pressed {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let matches = self.matches();
-        let last = matches.len().saturating_sub(1);
+        if let Some(at) = moved(key, self.at, matches.len()) {
+            self.at = (!matches.is_empty()).then_some(at);
+            return Pressed::Stay;
+        }
         match key.code {
             KeyCode::Esc => return Pressed::Close,
             KeyCode::Char('c') if control => return Pressed::Close,
             KeyCode::Backspace if self.input.value().is_empty() => return Pressed::Close,
             KeyCode::Enter => return self.enter(&matches),
-            KeyCode::Down | KeyCode::Tab => self.step(true, last),
-            KeyCode::Up | KeyCode::BackTab => self.step(false, last),
-            KeyCode::Char(c @ ('n' | 'p')) if control => self.step(c == 'n', last),
             _ => {
                 type_into(&mut self.input, key);
                 let some = !self.input.value().trim().is_empty() && !self.matches().is_empty();
@@ -158,15 +187,6 @@ impl Palette {
             }
         }
         Pressed::Stay
-    }
-
-    fn step(&mut self, down: bool, last: usize) {
-        self.at = Some(match self.at {
-            None if down => 0,
-            None => last,
-            Some(at) if down => (at + 1).min(last),
-            Some(at) => at.saturating_sub(1),
-        });
     }
 
     fn enter(&self, matches: &[&'static Operation]) -> Pressed {
@@ -251,6 +271,7 @@ mod tests {
             ("cpwk\n", Action::CopyTo),
             ("revert\n", Action::Revert),
             ("text\n", Action::Text),
+            ("lib\n", Action::Save),
             ("\t\t\n", Action::Steps),
         ] {
             assert_eq!(run(true, true, keys), Ok(action), "{keys}");

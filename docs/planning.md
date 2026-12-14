@@ -323,9 +323,13 @@ preview joins the draft as one undo step on `Enter`.
 ## 10. Library
 
 - `o` opens a fuzzy list of the library with folder, profile, time and load, then `Empty workout`.
-  Inserting copies the description as it is.
+  Inserting copies the description as it is. The picked template shows on the dashboard meanwhile.
+- Folders come before plans, and a workout that occurs more than once is listed once: the "Sherman"
+  plan repeats its workouts up to 8 times, and the library of 37 has 15 different ones.
+- Load and time are computed under today's threshold, not taken from when the template was saved.
+- The library is fetched in the background, so a failure only takes the templates away.
 - Workouts with power targets say `power` in `ORANGE` instead of a load.
-- `S`, or `:save to library`, saves the workout under the cursor: name, then folder, with
+- `S`, or `:save to library`, saves the workout under the cursor, also one that has been run: name, then folder, with
   `New folder…` as the last entry. `PLAN` folders are not offered for saving.
 - A workout of that name in that folder asks `Replace or keep both`.
 - Saving goes out immediately, since it does not touch the calendar, and the footer confirms it.
@@ -347,7 +351,7 @@ Intervals.icu plans.
 | 4 | Workout text and `E` | done |
 | 5 | Step editor and new workouts | done |
 | 6 | Palette, scale, progress, swap | done |
-| 7 | Library | not started |
+| 7 | Library | done |
 
 **0. Every workout visible and reachable.** Remove the dedup. The cursor becomes a day and a workout in
 it, in rows, cards and the day view. `H`/`L` change week in the Days panel. `×2` and `1/2` markers. Fix

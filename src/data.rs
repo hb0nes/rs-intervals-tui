@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     api::Api,
     draft::{Changes, Mark},
+    script::Script,
     workout::{Metrics, PlanEvent, PlanKey},
 };
 
@@ -135,6 +136,28 @@ impl Zones {
     }
 
     pub(crate) fn plan_event(&self, event: &mut Workout) -> Result<PlanEvent> {
+        let start = NaiveDateTime::parse_from_str(&event.start_date_local, "%Y-%m-%dT%H:%M:%S")
+            .context("Invalid Intervals.icu workout date")?;
+        Ok(self.workout(event, start))
+    }
+
+    /// A workout from the library, on no day in particular. Its numbers are today's: those
+    /// stored with it can be of an older threshold. `None` for other sports.
+    pub(crate) fn template(&self, workout: &mut Workout) -> Option<PlanEvent> {
+        if !workout.is_run() {
+            return None;
+        }
+        let event = self.workout(workout, NaiveDateTime::default());
+        let steps = Script::parse(&event.description).steps();
+        Some(if steps.is_empty() {
+            event
+        } else {
+            let metrics = self.measure(&steps);
+            PlanEvent { metrics, ..event }
+        })
+    }
+
+    fn workout(&self, event: &mut Workout, start: NaiveDateTime) -> PlanEvent {
         let mut metrics = Metrics {
             secs: event.moving_time.unwrap_or_default(),
             meters: event.distance.unwrap_or_default(),
@@ -159,10 +182,9 @@ impl Zones {
                 metrics.profile.retain(|&(secs, _)| secs > 0.0);
             }
         }
-        Ok(PlanEvent {
+        PlanEvent {
             key: PlanKey::Sent(event.id.as_i64().unwrap_or_default()),
-            start: NaiveDateTime::parse_from_str(&event.start_date_local, "%Y-%m-%dT%H:%M:%S")
-                .context("Invalid Intervals.icu workout date")?,
+            start,
             sport: event.sport.clone().unwrap_or_else(|| "Run".into()),
             name: event.name.clone().unwrap_or_else(|| "Run".into()),
             description: event.description.take().unwrap_or_default(),
@@ -178,7 +200,7 @@ impl Zones {
                 .filter_map(|&k| Some((k.into(), event.rest.remove(k)?)))
                 .filter(|(_, v): &(String, _)| !v.is_null())
                 .collect(),
-        })
+        }
     }
 
     /// What Intervals.icu would compute for these steps.
@@ -466,6 +488,8 @@ pub(crate) struct Target {
 pub(crate) struct Workout {
     #[serde(default)]
     id: serde_json::Value,
+    /// Empty for workouts in the library.
+    #[serde(default)]
     start_date_local: String,
     #[serde(rename = "type")]
     sport: Option<String>,
@@ -495,7 +519,7 @@ pub(crate) struct Workout {
 }
 
 /// Event fields a copy or a resend keeps, untouched.
-const EXTRA: [&str; 5] = ["target", "indoor", "color", "tags", "sub_type"];
+pub const EXTRA: [&str; 5] = ["target", "indoor", "color", "tags", "sub_type"];
 
 impl Workout {
     fn day(&self) -> Result<NaiveDate> {
