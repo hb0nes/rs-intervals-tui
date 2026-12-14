@@ -180,6 +180,30 @@ impl Draft {
         ) {
             Self::reconcile(changes, events, &loaded);
         }
+        self.trim_history();
+    }
+
+    fn trim_history(&mut self) {
+        let same = |a: &Changes, b: &Changes| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((ka, a), (kb, b))| {
+                    ka == kb
+                        && match (&a.now, &b.now) {
+                            (Some(a), Some(b)) => a.same(b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
+        };
+        for stack in [&mut self.undo, &mut self.redo] {
+            stack.dedup_by(|a, b| same(&a.changes, &b.changes));
+            if stack
+                .last()
+                .is_some_and(|s| same(&s.changes, &self.changes))
+            {
+                stack.pop();
+            }
+        }
     }
     fn reconcile(changes: &mut Changes, events: &[PlanEvent], loaded: &impl Fn(NaiveDate) -> bool) {
         changes.retain(|key, c| {
@@ -213,38 +237,40 @@ impl Draft {
 
     /// Settles a conflict with the server's version: `mine` goes over it, or is dropped for it.
     pub fn resolve(&mut self, key: PlanKey, theirs: Option<PlanEvent>, mine: bool) {
-        let Some(change) = self.changes.remove(&key) else {
+        if !self.changes.contains_key(&key) {
             return;
-        };
+        }
         self.revision += 1;
-        // Resolution supersedes this workout's old base in both directions.
-        for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
-            snapshot.changes.remove(&key);
+        // Rebase older edits too. A recreated workout needs one stable ID
+        // throughout both stacks, including after a restart.
+        let target = theirs
+            .as_ref()
+            .map_or_else(|| PlanKey::New(Uuid::new_v4()), |e| e.key);
+        for changes in std::iter::once(&mut self.changes).chain(
+            self.undo
+                .iter_mut()
+                .chain(&mut self.redo)
+                .map(|s| &mut s.changes),
+        ) {
+            let Some(mut change) = changes.remove(&key) else {
+                continue;
+            };
+            if !mine || theirs.as_ref().is_some_and(|e| e.paired) {
+                continue;
+            }
+            if let Some(now) = &mut change.now {
+                if theirs.as_ref().is_some_and(|e| e.same(now)) {
+                    continue;
+                }
+                now.key = target;
+                now.uid = theirs.as_ref().and_then(|e| e.uid);
+            } else if theirs.is_none() {
+                continue;
+            }
+            change.base = theirs.clone();
+            changes.insert(target, change);
         }
-        let Some(now) = change.now.filter(|_| mine) else {
-            // Deleting what they changed still deletes it.
-            if let Some(theirs) = theirs.filter(|_| mine) {
-                let base = Some(theirs);
-                self.changes.insert(key, Change { base, now: None });
-            }
-            return;
-        };
-        match theirs {
-            Some(base) if base.same(&now) => {}
-            Some(base) => {
-                let change = Change {
-                    base: Some(base),
-                    now: Some(now),
-                };
-                self.changes.insert(key, change);
-            }
-            // Gone there, so keeping it means making it again.
-            None => {
-                let key = PlanKey::New(Uuid::new_v4());
-                let now = Some(PlanEvent { key, ..now });
-                self.changes.insert(key, Change { base: None, now });
-            }
-        }
+        self.trim_history();
     }
 }
 
@@ -270,6 +296,30 @@ pub(crate) mod tests {
         pair: 1,
     };
 
+    #[test]
+    fn keeping_mine_rebases_history_without_undoing_an_unrelated_workout() {
+        for theirs in [None, Some(event(1, 1, "changed on server"))] {
+            let events = [event(1, 1, "first"), event(2, 2, "second")];
+            let mut d = Draft::default();
+            let key = events[0].key;
+            d.apply(AT, &events, [(key, Some(event(1, 1, "mine")))]);
+            d.apply(AT, &events, [(events[1].key, None)]);
+            d.resolve(key, theirs.clone(), true);
+            let resolved = *d.changes.keys().find(|k| **k != events[1].key).unwrap();
+            assert_eq!(d.undo(), Some(AT));
+            assert_eq!(d.changes.len(), 1);
+            let c = &d.changes[&resolved];
+            assert_eq!(c.shown().unwrap().name, "mine");
+            assert_eq!(
+                c.base.as_ref().map(|e| &e.name),
+                theirs.as_ref().map(|e| &e.name)
+            );
+            d.undo();
+            assert!(d.changes.is_empty());
+            d.redo();
+            assert!(d.changes.contains_key(&resolved));
+        }
+    }
     #[test]
     fn taking_theirs_survives_undo_and_redo_of_other_workouts() {
         let mut d = Draft::default();
@@ -312,6 +362,7 @@ pub(crate) mod tests {
         };
         gone.settle(&[made], |_| true);
         assert!(gone.changes.is_empty(), "it was created after all");
+        assert!(!gone.recoverable());
     }
 
     #[test]
