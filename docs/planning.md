@@ -1,0 +1,380 @@
+# Planning workouts from the TUI
+
+Create, edit, copy, move and delete planned workouts without leaving the dashboard.
+Sections 1 to 11 say what gets built and why. Section 12 cuts it into phases and tracks them.
+
+## 1. The flow it has to serve
+
+> Last week was good except for one day. Select it with `V`, yank, go to next week, paste,
+> move to the day that should change, edit it with `:`, `<` `>` or `e`, then `:w`.
+
+Every decision below is checked against that flow first, then against deloading a week,
+progressing one, and cleaning up stray workouts.
+
+## 2. Decisions
+
+| Question | Decision | Reason |
+|---|---|---|
+| How do you edit? | Keys on the calendar, a `:` palette for operations with settings, `$EDITOR` for one workout as text | Small edits stay one key; week-sized ones show their effect before you commit |
+| When does Intervals.icu change? | Only on `:w`, after a review sheet | Edits are a draft until then |
+| Does paste replace? | Never. `p` always adds next to what is there | Vim does not override either; `d` and `u` make cleaning up cheap |
+| Does moving onto a busy day swap? | No, both workouts stay on that day | Same rule as paste |
+| How do you delete? | `d`, one key, on the workout under the cursor or the selection | `u` undoes, `Ctrl-R` redoes |
+| Duplicate workouts | All of them show and count | They cannot be cleaned up while hidden |
+| Quitting with unsent changes | Prompts, like Vim's `:confirm q` | `:q!` discards, `:wq` sends and quits |
+| Finished workouts | A workout paired with a run is locked | It is history |
+| Templates | Your Intervals.icu workout library, read and write | They stay usable on the website |
+| Scaling rules | Fixed, in section 8 | Predictable beats configurable |
+
+The lock is on the paired **workout**, not on the day. 11-27 has a finished "Easy 50m" and an
+unpaired copy of it; locking the day would make that copy impossible to delete.
+
+## 3. What exists today
+
+Findings from the code and the live account, 2026-12-14.
+
+- `Report::fill` (`src/data.rs`) drops a planned workout when day, name and moving time match an
+  earlier one (`seen.insert`). 11-27 therefore shows and counts one "Easy 50m" of two.
+- `day_card` (`src/days.rs`) draws only a day's first workout and reduces the rest to `+1`. The
+  selection is a day, so a second workout cannot be pointed at.
+- In the Days panel `H` and `L` act as `h` and `l` (`navigate` lowercases the key). There is no
+  way to change week without leaving the panel.
+- `Report` keeps only derived values. Name, description, pairing and `updated` are needed to
+  edit, and are thrown away after `fill`.
+- All requests go through a `curl` subprocess that can only GET.
+- 30 of the 37 library workouts have power targets (`- 45m z2` means a power zone), among them 6
+  of the 7 in the "Workouts" folder. Their load is wrong for running: "Hills/VO2Max" says 818.
+
+### Numbers the draft can compute itself
+
+Checked against all 51 planned workouts from 2026-11-06 to 2026-12-27.
+
+| Value | Formula | Match |
+|---|---|---|
+| Load | `round(hours * m * m / 100)`, `m` = time-weighted mean of each step's pace range midpoint, in % of threshold | 51 of 51 |
+| Minutes per zone | each step's whole duration goes to the zone of its range midpoint | 51 of 51 |
+| Fitness, fatigue | `x += (load - x) * (1 - exp(-1 / n))`, `n` = 42 and 7 | within 0.00001 over 17 days |
+| Distance | `m / 100 * threshold * seconds` | up to 286 m too long; the website counts walking rests as shorter |
+
+So load, easy/hard and Form in a draft are exact. Distance is shown with a `~` until sent.
+
+## 4. Model
+
+```rust
+/// Server id, or a uuid made here for a workout that has not been sent yet.
+enum PlanKey { Sent(i64), New(Uuid) }
+
+struct PlanEvent {
+    key: PlanKey,
+    start: NaiveDateTime,        // the time of day survives a move
+    sport: String,
+    name: String,
+    description: String,         // the source of truth, as on the website
+    metrics: Metrics,            // from the server, or computed once the description changes
+    paired: bool,                // locked
+    updated: Option<String>,     // for conflict detection
+    extra: Extra,                // target, indoor, color, tags: copied along by yank
+}
+
+struct Metrics { secs: f64, meters: f64, load: Option<f64>, zones: [f64; 7], steps: Vec<Step> }
+
+struct Draft {
+    changes: BTreeMap<PlanKey, Option<PlanEvent>>,   // None = deleted
+    undo: Vec<Snapshot>, redo: Vec<Snapshot>,        // earlier `changes`, plus the cursor
+}
+
+struct Register { span: Span, events: Vec<(u16, PlanEvent)> }   // day offset from the start
+enum Span { Days, Weeks(u16) }
+```
+
+- `Report` gains `events: Vec<PlanEvent>`. Week totals, calendar and Form derive from
+  `events` with `changes` applied, through one pure function used for both the plain and the
+  drafted dashboard. `fill` keeps the actual side only.
+- Undo stores earlier `changes`, not inverse operations, so a refresh that replaces `events`
+  leaves the draft and its history valid.
+- A change that returns a workout to its original state removes the entry. Deleting a workout
+  that was never sent does too.
+- Form: the wellness endpoint returns projected fitness and fatigue for future days. The draft adds
+  the effect of each day's load difference to those, using the formula above. A difference on
+  today counts only while today has no run.
+- Nothing persists between sessions except the journal (section 7). No migration.
+
+### Modules
+
+| File | Role |
+|---|---|
+| `src/workout.rs` (new) | Pure. Workout text to lines and back, metrics, scaling, progression |
+| `src/draft.rs` (new) | Pure. Draft, undo, register, diff for the review, conflict merge |
+| `src/api.rs` (new) | All network access, and the only place that reads `INTERVALS_API_KEY` |
+| `src/journal.rs` (new) | Sent changes on disk |
+| `src/palette.rs`, `src/sheet.rs`, `src/steps.rs` (new) | Drawing and key handling for `:`, operation sheets and the step editor |
+| `src/data.rs` | Report and derivation; loses `get` and `api_key` |
+| `src/interactive.rs` | Modes and the event loop; holds no date or load arithmetic |
+
+### Dependencies
+
+| Need | Choice | Why |
+|---|---|---|
+| HTTP | `ureq` 3 with rustls, replacing `curl` everywhere | Writes need status codes, error bodies and request bodies. `curl` with the key on stdin has no clean way to take a body as well |
+| Fuzzy search | `nucleo-matcher` | Helix's matcher |
+| Text fields | `tui-input` | Cursor and Unicode handling is solved |
+| Ids, temp file | `uuid` v4, `tempfile` | Standard |
+| Workout text | Written here | No Rust crate reads it, and the API has no endpoint that parses without saving |
+
+## 5. Keys
+
+These work on the overview, where a line is a week, and in the Days panel, where the cursor is on
+one workout.
+
+| Key | Days panel | Overview |
+|---|---|---|
+| `h j k l` | move; `j`/`k` visit every workout of a day before leaving it | `j`/`k` weeks |
+| `H` / `L` | previous / next week, same weekday | |
+| `v` | select days from here, across weeks with `H`/`L` | |
+| `V` | select the week | select weeks, extend with `j`/`k` |
+| `y` | yank the workout or selection | yank the week or selection |
+| `d` | delete it, into the register | same |
+| `p` | paste from the cursor's day on; a yanked week lands on the cursor's week, weekday to weekday | paste into the week |
+| `m` | pick up the workout, `h j k l H L` to carry, `Enter` to drop, `Esc` to put back | |
+| `<` / `>` | open the scale sheet at 90% / 110%; pressed again, 10% further | same, for the week |
+| `e` | step editor | |
+| `E` | this workout in `$EDITOR` | |
+| `o` | new workout on this day | |
+| `S` | save this workout to the library | |
+| `.` | repeat the last delete, paste, scale or progress here | same |
+| `u` / `Ctrl-R` | undo / redo | same |
+| `:` | palette and commands | same |
+| `W` | same as `:w` | same |
+| `Esc` | drop the selection | same |
+
+- Yanking reads, so finished workouts can be yanked; the copy is a fresh, unlocked plan. Runs
+  without a plan are not copied.
+- On a selection, `d`, `m` and scaling skip locked workouts and the footer says how many. On a
+  single locked workout they do nothing and say why.
+- `d` on a week deletes every unlocked workout in it. There is no confirmation; `u` is the way back.
+- Pasting past the loaded weeks is refused whole, never cut short.
+- `r`/`R` stays refresh, and is distinct from `Ctrl-R`.
+
+### Commands
+
+An exact command wins over a fuzzy match on an operation's name.
+
+| Command | Does |
+|---|---|
+| `:w` | review, then `Enter` sends |
+| `:wq`, `:x` | the same, then quit once sent |
+| `:q` | quit; prompts when there are unsent changes |
+| `:q!` | quit and discard |
+| `:revert` | pick an earlier send and load its reversal as a draft |
+
+`q` and `Ctrl-C` on the dashboard behave like `:q`. A second `Ctrl-C` at the prompt quits.
+
+## 6. What you see
+
+Markers use existing roles, so all themes work without new colours: `+` new in `EASY`, `~` changed
+in `ACCENT`, `-` deleted in `HARD` with the row dimmed to `EDGE`, `↷` moved in `PLAN`. A deleted
+workout stays visible at its place until sent, and the cursor can rest on it.
+
+- **Days, rows:** one line per workout, marker before the time. Duplicates (same day, name and
+  length) show `×2` after the name in `MUTED`.
+- **Days, cards:** a day with several workouts draws the one under the cursor, with `1/2` in the
+  header instead of `+1`.
+- **Overview and charts:** planned values follow the draft. A changed week carries `~`.
+- **Draft line:** while a draft exists, the footer's first line reads
+  `DRAFT 7 changes · load 328 → 236 · Form Sun -10 → -4 · :w send · u undo`.
+- **No draft:** the dashboard looks exactly as it does now.
+
+### Review sheet
+
+```
+╭ Send to Intervals.icu · 3 changes ───────────────────╮
+│ ~ Tue 22  Sub-T 2x12m → Sub-T 2x10m    50m → 46m     │
+│ ↷ Thu 24  Sub-T 4x6m  → Wed 23                       │
+│ - Sun 27  Easy 70m                     70m · L62     │
+│                                                      │
+│ 12-21  load 328 → 260   easy/hard 79/21 → 74/26      │
+│ Form   Sun 27   -9 → -2                              │
+╰ Enter send · j/k scroll · Esc back ──────────────────╯
+```
+
+`:w` without changes says `Nothing to send`.
+
+### Messages
+
+| When | Text |
+|---|---|
+| Locked workout | `Already run, so it's locked · y still copies it` |
+| Selection had locked workouts | `2 already run, left as they are` |
+| Paste with an empty register | `Nothing yanked` |
+| Paste outside the loaded weeks | `Past the loaded weeks · start with a higher week count` |
+| Quit with a draft | `3 unsent changes · w send · d discard · Esc stay` |
+| Sending | `Sending 2 of 3…` |
+| Sent | `Sent 3 changes · :revert undoes them` |
+| Failed part way | `Sent 2 of 3 · <reason> · the rest is still in your draft · :w retries` |
+| Offline or rejected key | `Couldn't reach Intervals.icu` / `Intervals.icu rejected the API key` |
+| Changed on the website | `Changed on Intervals.icu too · o keep yours · t take theirs` |
+| Text that can't be read | `Line 4: "12mm" isn't a duration · Enter edit again · Esc drop the edit` |
+| Empty library | `Your Intervals.icu library is empty · S saves the workout under the cursor` |
+
+## 7. Sending
+
+1. Refetch the events in the affected range.
+2. A workout whose `updated` differs from when the draft was made, or that is gone, is a conflict. It
+   is marked in the review, and `Enter` waits until each one has `o` or `t`.
+3. Create, then update, then delete, so a failure never loses a workout that has no replacement yet.
+   - Create: `POST /events/bulk?upsertOnUid=true`, with the draft's uuid as `uid`. A retry after a
+     lost response then updates instead of duplicating.
+   - Update and move: `PUT /events/{id}` with only the changed fields.
+   - Delete: `PUT /events/bulk-delete`.
+4. Each success leaves the draft at once. Whatever fails stays in it.
+5. Append what was sent, with the originals, to the journal. Then refetch the report.
+
+The journal is `$XDG_STATE_HOME/intervals-weeks/journal.jsonl`, or under `~/.local/state`, mode 0600,
+last 50 sends. `:revert` builds a normal draft from an entry, so it passes the same review and
+conflict check. A workout that was deleted comes back under a new id.
+
+Refreshing with `R` keeps the draft. Sending runs in a background thread, as refresh does.
+
+### Security
+
+- The key already reaches this process for streams. With `ureq` it goes into one Authorization
+  header to `https://intervals.icu` and nowhere else. Errors never include request headers.
+- `$EDITOR` starts with `INTERVALS_API_KEY` removed from its environment.
+- The journal and the temp file hold workouts, never the key.
+
+## 8. Changing a workout
+
+### Text
+
+A description is kept as lines. Only the lines an edit touches are rewritten; everything else goes
+back byte for byte, including anything this parser does not know.
+
+Understood: headings, `Nx`, and `- <duration> [words] <target> [Pace] [n% HR] [intensity=kind]`, with
+durations such as `11m`, `1m30s`, `45s`, `1h5m` and distances in `km` and `mtr`, and targets as
+`72-76% Pace`, `95% Pace`, `z2 Pace` or the same without `Pace`, which means power.
+
+A workout with a line or a power target that gives no pace still sends fine. Its load shows `L?`, week
+totals leave it out and say so with a trailing `+`, and the server's number replaces it after sending.
+
+### Step editor, `e`
+
+`j`/`k` step, `h`/`l` field, `+`/`-` adjust, `i` type a value, `a` add a step, `d` delete one, `E` as
+text, `Enter` keep, `Esc` drop the edit. Adjusting moves reps by 1, work and easy steps by 1 minute,
+rests by 15 seconds and a pace range by 1%. Profile, time and load follow every key.
+
+The name follows the steps when it contains their old size: `2x12m` in "Sub-T 2x12m", `45m` in
+"Easy 45m". A name that doesn't match its steps is left alone. `n` edits it directly.
+
+### As text, `E`
+
+`$VISUAL`, then `$EDITOR`, then `vi`. The file holds `name:`, `date:`, a blank line and the
+description. An unchanged file or a non-zero exit (`:cq`) changes nothing.
+
+### Scale
+
+Paces and rests stay. With `f` as the volume:
+
+| Part | Rule |
+|---|---|
+| Reps | `round(reps * f)`, at least 1 |
+| Steady steps | to the nearest 5 minutes, at least 5 |
+| Warm-up | `round(min * f)`, not below 10 minutes, never longer than it was when `f` < 1 |
+| Cool-down | the same, not below 8 minutes |
+
+The sheet can switch from fewer reps to shorter reps: the count stays and each rep becomes
+`min * f`, to the nearest 30 seconds. It lists every workout as `old → new`, or `no change` where
+rounding lands on the same workout (4x6 at 90%).
+
+Reference case: at 70%, the original week of 12-14 gives Recovery 15m, 2x8m, Easy 30m, 3x6m,
+Easy 30m, 6x3m and 50m, with 10 minute warm-ups and 8 minute cool-downs, load 236. This is the deload
+made by hand that day, and it is a test.
+
+### Progress
+
+One notch per workout: reps of 4 minutes or less gain a rep, longer ones a minute each, easy runs 5
+minutes. Recovery runs stay. This is the pattern of the last weeks: 7x3 to 8x3, 4x5 to 4x6, 2x11 to 2x12.
+Every line in the sheet can be adjusted or switched off before `Enter`.
+
+## 9. Palette
+
+`:` lists operations with their key beside them, filtered as you type: new workout, edit steps, edit as
+text, rename, scale, progress, swap with week, copy to week, move, delete, save to library, revert.
+Swap trades the unlocked workouts of two weeks. Each sheet previews on the panels behind it, and the
+preview joins the draft as one undo step on `Enter`.
+
+## 10. Library
+
+- `o` opens a fuzzy list of the library with folder, profile, time and load, then `Empty workout`.
+  Inserting copies the description as it is.
+- Workouts with power targets say `power` in `ORANGE` instead of a load.
+- `S`, or `:save to library`, saves the workout under the cursor: name, then folder, with
+  `New folder…` as the last entry. `PLAN` folders are not offered for saving.
+- A workout of that name in that folder asks `Replace or keep both`.
+- Saving goes out immediately, since it does not touch the calendar, and the footer confirms it.
+
+## 11. Not included
+
+Whole weeks as text, keeping a draft between sessions, editing finished workouts, sports other than
+running, races and notes, targets by heart rate alone, deleting from the library, and applying
+Intervals.icu plans.
+
+## 12. Phases
+
+| # | Phase | Status |
+|---|---|---|
+| 0 | Every workout visible and reachable | not started |
+| 1 | Draft and delete | not started |
+| 2 | Sending | not started |
+| 3 | Select, yank, paste, move | not started |
+| 4 | Workout text and `E` | not started |
+| 5 | Step editor and new workouts | not started |
+| 6 | Palette, scale, progress, swap | not started |
+| 7 | Library | not started |
+
+**0. Every workout visible and reachable.** Remove the dedup. The cursor becomes a day and a workout in
+it, in rows, cards and the day view. `H`/`L` change week in the Days panel. `×2` and `1/2` markers. Fix
+the standing `chunks_exact` lint so clippy can run with `-D warnings`.
+*Done when:* 11-27 shows both "Easy 50m" in rows and in cards, the cursor lands on each, that week's plan
+counts both, and `L` on a Tuesday lands on the next Tuesday.
+
+**1. Draft and delete.** `PlanEvent` in the report, one derivation for plain and drafted, `draft.rs`, `d`,
+`u`, `Ctrl-R`, markers, the draft line, Form by difference, and the quit prompt with discard and stay.
+*Done when:* deleting a workout dims its row and changes the week's load, easy/hard and the Form line;
+`u` restores the exact earlier screen; `q` prompts.
+
+**2. Sending.** `api.rs` on `ureq` for every request, the review sheet, `:w`, `W`, `:wq`, `:q!`, conflicts,
+journal, `:revert`, and `w` in the quit prompt. Remove curl from the README. Confirm on the scratch week
+that `upsertOnUid` does not duplicate and that a `PUT` of `start_date_local` alone moves a workout.
+*Done when:* a deleted scratch workout is gone from the website, `:revert` then `:w` brings it back, and an
+edit made on the website in between is reported instead of overwritten.
+
+**3. Select, yank, paste, move.** `v`, `V`, `y`, `p`, `m`, `.` for these, on both panels.
+*Done when:* `V y j p :w` on the overview copies a finished week into an empty one, weekday to weekday, and
+pasting twice leaves two of each.
+
+**4. Workout text and `E`.** `workout.rs` with metrics. Tests: every line shape in the account returns
+unchanged, and computed load and zones equal the server's for the cases in section 3.
+*Done when:* changing `12m` to `10m` in the editor updates load, profile and Form before sending, and the
+server's load after sending is the same number.
+
+**5. Step editor and new workouts.** `e`, rename, `o` with an empty workout.
+*Done when:* 8x3 becomes 6x3 with two presses of `-` and the name follows.
+
+**6. Palette, scale, progress, swap.** Fuzzy `:`, the sheets, `<`, `>`, `.` for both.
+*Done when:* the reference deload in section 8 comes out of `V <` at 70%, and swapping two weeks twice
+leaves no changes.
+
+**7. Library.** Templates in `o`, `S`, folders.
+*Done when:* a saved workout appears on the website and can be inserted on another day.
+
+### Rules for every phase
+
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- **Look at it:** drive the app in tmux in rows and cards, at 160 and 80 columns, in classic and one
+  pastel theme.
+- **Never touch existing workouts when testing.** Automated tests talk to a local stub. Live checks use one
+  empty week about 10 weeks ahead, stop if it isn't empty, and leave it empty.
+- **Reuse:** `ui::panel`, the colour roles in `ui.rs`, `days::profile`, `clock`, `pace`, `zone_color`,
+  `status` and `TINT_STYLE`. A new colour has to become a role in `theme.rs`.
+- **Every failure is on screen** with a way forward, and never costs a draft.
+- **README:** keys are documented in the phase that adds them.
