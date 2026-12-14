@@ -30,6 +30,8 @@ Requires Rust and Bash on macOS or Linux. Supply your Intervals.icu API key thro
 - `Enter`: on the overview, jump to the week's days; on the Days panel, open the selected workout; on a chart, zoom it. In a zoom, `h` / `l` inspects and pans.
 - `q`: go back, or quit from the dashboard.
 
+Inside `e`, use `gg` and `G` for the first and last steps. `3+` applies three increments, `.` repeats the last adjustment. Use `A` above, `a` below, `J` and `K` to reorder, and `y` / `p` to copy a step or a whole repeat at its heading. Select consecutive plain steps with `v`, move to the other end, then press `r` or a count such as `4r` to group them. The profile marks each occurrence. Nested repeats stay in the text editor.
+
 Accepted draft changes are checkpointed locally under `$XDG_STATE_HOME/intervals-weeks` (default `~/.local/state/intervals-weeks`), per athlete. After an interruption use `r` to restore, `d` to discard, or `q` to leave the checkpoint for later. Only the first simultaneous session owns recovery. Unaccepted previews and undo history stay in memory. Inside the step editor, `u` and `Ctrl-R` undo and redo individual changes. After Enter the workout is one dashboard undo step.
 
 In a day:

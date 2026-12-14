@@ -38,6 +38,11 @@ struct State {
     pace: bool,
 }
 pub struct Editor {
+    anchor: Option<usize>,
+    register: Option<(bool, Vec<String>)>,
+    pending_g: bool,
+    count: u32,
+    last_adjust: Option<(bool, i32, u32)>,
     undo: Vec<State>,
     redo: Vec<State>,
     /// As opened, and as the edits leave it.
@@ -83,6 +88,11 @@ impl Editor {
     pub fn new(event: PlanEvent, from: At, fresh: bool) -> Option<Self> {
         let script = Script::parse(&event.description);
         let mut editor = Self {
+            anchor: None,
+            register: None,
+            pending_g: false,
+            count: 0,
+            last_adjust: None,
             undo: vec![],
             redo: vec![],
             base: event.clone(),
@@ -148,6 +158,9 @@ impl Editor {
         }
     }
     fn restore(&mut self, state: State) {
+        self.anchor = None;
+        self.count = 0;
+        self.pending_g = false;
         self.event = state.event;
         self.script = Script::parse(&self.event.description);
         self.origin = state.origin;
@@ -210,25 +223,59 @@ impl Editor {
             }
             return Pressed::Stay;
         }
-        match letter(key.code) {
+        let code = letter(key.code);
+        if let KeyCode::Char(d @ '0'..='9') = code
+            && !control
+        {
+            self.count = (self.count * 10 + d.to_digit(10).unwrap()).min(99);
+            return Pressed::Stay;
+        }
+        let n = std::mem::take(&mut self.count);
+        let gg = std::mem::take(&mut self.pending_g);
+        match code {
             _ if stop => return Pressed::Drop,
             _ if control => {}
+            KeyCode::Esc if self.anchor.take().is_some() || n > 0 || gg => return Pressed::Stay,
             KeyCode::Esc | KeyCode::Char('q') => return Pressed::Drop,
+            KeyCode::Char('v') => {
+                if self.anchor.take().is_none() {
+                    self.anchor = Some(self.at)
+                }
+            }
+            KeyCode::Char('g') if gg => self.at = 0,
+            KeyCode::Char('g') => self.pending_g = true,
+            KeyCode::Char('G') => self.at = self.rows().len() - 1,
+            KeyCode::Char('y') => self.yank_steps(false),
+            KeyCode::Char('d') if self.anchor.is_some() => self.yank_steps(true),
+            KeyCode::Char('p') => self.paste_steps(),
+            KeyCode::Char('J' | 'K') => self.reorder(code == KeyCode::Char('J')),
+            KeyCode::Char('A') => self.add_above(),
+            KeyCode::Char('r') if self.anchor.is_some() => self.group(n.max(2)),
+            KeyCode::Char('.') => {
+                if let Some((pace, by, times)) = self.last_adjust {
+                    self.pace = pace;
+                    self.adjust_many(by, if n == 0 { times } else { n })
+                }
+            }
             KeyCode::Enter => return Pressed::Keep,
             KeyCode::Char('E') => return Pressed::Text,
             KeyCode::Char('j') => self.at += 1,
             KeyCode::Char('k') => self.at = self.at.saturating_sub(1),
             KeyCode::Char('h') => self.pace = false,
             KeyCode::Char('l') => self.pace = true,
-            KeyCode::Char('+' | '=') => self.adjust(1),
-            KeyCode::Char('-' | '_') => self.adjust(-1),
+            KeyCode::Char('+' | '=') => self.adjust_many(1, n.max(1)),
+            KeyCode::Char('-' | '_') => self.adjust_many(-1, n.max(1)),
             KeyCode::Char('i') => self.typing = Some((Typing::Value, self.value().into())),
             KeyCode::Char('n') => {
                 self.typing = Some((Typing::Name, self.event.name.clone().into()));
             }
             KeyCode::Char('a') => self.add(),
             KeyCode::Char('r') => self.repeat(),
-            KeyCode::Char('d') => self.delete(),
+            KeyCode::Char('d') => {
+                self.yank_steps(false);
+                self.notice = None;
+                self.delete()
+            }
             _ => {}
         }
         self.update(zones);
@@ -238,6 +285,7 @@ impl Editor {
     /// Takes the text's numbers over into the workout, and the name along with them.
     fn update(&mut self, zones: &Zones) {
         self.at = self.at.min(self.rows().len() - 1);
+        self.anchor = self.anchor.map(|i| i.min(self.rows().len() - 1));
         let text = self.script.text();
         let event = if text == self.base.description {
             self.base.clone()
@@ -267,6 +315,176 @@ impl Editor {
         }
     }
 
+    fn adjust_many(&mut self, by: i32, n: u32) {
+        for _ in 0..n {
+            self.adjust(by)
+        }
+        self.last_adjust = Some((self.pace, by, n));
+    }
+    fn range(&self) -> std::ops::RangeInclusive<usize> {
+        let a = self.anchor.unwrap_or(self.at);
+        a.min(self.at)..=a.max(self.at)
+    }
+    fn selected_lines(&self) -> Option<(bool, std::ops::Range<usize>)> {
+        let rows = self.rows();
+        let range = self.range();
+        let start = rows[*range.start()];
+        let end = rows[*range.end()];
+        match (start, end) {
+            (Row::Reps(b), Row::Reps(c)) if b == c => {
+                Some((true, self.script.blocks[b].lines.clone()))
+            }
+            (Row::Step(b, i), Row::Step(c, j)) => {
+                let a = self.piece(b, i).line;
+                let last = self.piece(c, j).line;
+                if b != c && self.script.blocks[b..=c].iter().any(|b| b.reps.is_some()) {
+                    return None;
+                }
+                if self.script.lines[a..=last]
+                    .iter()
+                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with('-'))
+                {
+                    return None;
+                }
+                Some((false, a..last + 1))
+            }
+            _ => None,
+        }
+    }
+    fn yank_steps(&mut self, delete: bool) {
+        let Some((block, range)) = self.selected_lines() else {
+            self.notice = Some("Select steps or one repeat heading".into());
+            return;
+        };
+        let lines = self.script.lines[range.clone()].to_vec();
+        self.register = Some((block, lines));
+        if delete {
+            let mut script = self.script.clone();
+            let full = script.blocks.iter().position(|b| {
+                b.steps.iter().all(|p| range.contains(&p.line))
+                    && b.steps.first().is_some_and(|p| p.line == range.start)
+                    && b.steps.last().is_some_and(|p| p.line + 1 == range.end)
+            });
+            if let Some(b) = full {
+                script.remove_block(b)
+            } else {
+                script.remove(range);
+            }
+            if script.blocks.is_empty() {
+                self.notice = Some("The last step stays".into());
+                return;
+            }
+            self.script = script;
+            self.at = *self.range().start();
+        } else {
+            self.notice = Some("Yanked · p paste".into());
+        }
+        self.anchor = None;
+    }
+    fn paste_steps(&mut self) {
+        let Some((block, lines)) = &self.register else {
+            self.notice = Some("Yank a step first".into());
+            return;
+        };
+        let row = self.row();
+        let (Row::Step(b, _) | Row::Reps(b)) = row;
+        let mut copy: Vec<_> = lines.iter().map(String::as_str).collect();
+        if *block || matches!(row, Row::Reps(_)) {
+            let at = self.script.blocks[b].lines.end;
+            copy.insert(0, "");
+            self.at = self
+                .rows()
+                .iter()
+                .take_while(|r| match r {
+                    Row::Step(i, _) | Row::Reps(i) => *i <= b,
+                })
+                .count();
+            self.script.insert(at, &copy);
+        } else if let Row::Step(b, s) = row {
+            copy.retain(|l| !l.trim().is_empty());
+            let at = self.piece(b, s).line + 1;
+            self.script.insert(at, &copy);
+            self.at += 1;
+        }
+        self.anchor = None;
+    }
+    fn add_above(&mut self) {
+        match self.row() {
+            Row::Reps(b) => self
+                .script
+                .insert(self.script.blocks[b].lines.start, &[STEADY, ""]),
+            Row::Step(b, s) => {
+                let at = self.piece(b, s).line;
+                let text = self.script.lines[at].clone();
+                self.script.insert(at, &[&text])
+            }
+        }
+        self.anchor = None;
+    }
+    fn group(&mut self, count: u32) {
+        let Some((false, range)) = self.selected_lines() else {
+            self.notice = Some("Select consecutive steps without headings".into());
+            return;
+        };
+        let Row::Step(b, _) = self.rows()[*self.range().start()] else {
+            return;
+        };
+        if self.script.blocks[b].reps.is_some() {
+            self.notice = Some("Already inside a repeat".into());
+            return;
+        }
+        let mut lines = vec![String::new(), format!("{count}x")];
+        lines.extend(
+            self.script.lines[range.clone()]
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .cloned(),
+        );
+        lines.push(String::new());
+        self.at = *self.range().start();
+        self.script.lines.splice(range, lines);
+        self.script = Script::parse(&self.script.text());
+        self.anchor = None;
+    }
+    fn reorder(&mut self, down: bool) {
+        let row = self.row();
+        let (Row::Step(b, _) | Row::Reps(b)) = row;
+        let block = &self.script.blocks[b];
+        let stride = if down { 1 } else { -1 };
+        if let Row::Step(_, s) = row
+            && block.steps.len() > 1
+        {
+            if let Some(other) = s
+                .checked_add_signed(stride)
+                .and_then(|i| block.steps.get(i))
+            {
+                self.script.lines.swap(block.steps[s].line, other.line);
+                self.at = self.at.saturating_add_signed(stride);
+            } else {
+                self.notice = Some("At block edge · move the repeat by its heading".into());
+            }
+        } else if let Some(other) = b
+            .checked_add_signed(stride)
+            .and_then(|i| self.script.blocks.get(i))
+        {
+            let (a, z) = if down { (block, other) } else { (other, block) };
+            let lines = &self.script.lines;
+            let swapped = lines[z.lines.clone()]
+                .iter()
+                .chain(&lines[a.lines.end..z.lines.start])
+                .chain(&lines[a.lines.clone()])
+                .cloned()
+                .collect::<Vec<_>>();
+            self.script
+                .lines
+                .splice(a.lines.start..z.lines.end, swapped);
+            self.at = self.at.saturating_add_signed(
+                stride * (other.steps.len() + usize::from(other.reps.is_some())) as isize,
+            );
+        }
+        self.script = Script::parse(&self.script.text());
+        self.anchor = None;
+    }
     fn adjust(&mut self, by: i32) {
         match self.row() {
             Row::Reps(b) => {
@@ -408,10 +626,29 @@ impl Editor {
         match &self.notice {
             Some(notice) => vec![Span::styled(format!(" {notice}"), bold)],
             None => vec![
-                Span::styled(" Steps ", bold),
-                Span::raw(
-                    " j/k step · h/l duration/pace · +/- adjust · i type · a add · r repeat · d delete · n name · E as text · Enter keep · Esc drop",
+                Span::styled(
+                    format!(
+                        " {} {}/{} {} ",
+                        if self.anchor.is_some() {
+                            "VISUAL"
+                        } else {
+                            "STEP"
+                        },
+                        self.at + 1,
+                        self.rows().len(),
+                        if self.pending_g {
+                            "g".into()
+                        } else if self.count > 0 {
+                            self.count.to_string()
+                        } else if self.pace {
+                            "pace".into()
+                        } else {
+                            "duration".into()
+                        }
+                    ),
+                    bold,
                 ),
+                Span::raw("hjkl · +/- adjust · i type · v select · r repeat · ? help"),
             ],
         }
     }
@@ -428,7 +665,14 @@ impl Editor {
             height: inner.height.min(2),
             ..line(inner.y)
         };
-        profile(buf, bars, &self.event.metrics.profile);
+        self.draw_profile(buf, bars);
+        if inner.height >= 5 {
+            Paragraph::new(Line::styled(
+                "Step           Duration  Target    Pace         Zone",
+                MUTED,
+            ))
+            .render(line(inner.y + 2), buf);
+        }
         let room = usize::from(inner.height.saturating_sub(5));
         let top = (self.at + 1).saturating_sub(room);
         for (i, (row, step)) in rows.iter().zip(&steps).enumerate().skip(top).take(room) {
@@ -451,10 +695,12 @@ impl Editor {
                 width: place.width.saturating_sub(indent),
                 ..place
             };
+            if self.range().contains(&i) {
+                buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::new().bg(TINT));
+            }
             if i == self.at {
+                buf[(inner.x, y)].set_symbol("▶").set_fg(ACCENT);
                 light(&mut text, lit);
-                let whole = Rect::new(inner.x, y, inner.width, 1);
-                buf.set_style(whole, Style::new().bg(TINT));
             }
             Paragraph::new(text).render(place, buf);
         }
@@ -463,6 +709,52 @@ impl Editor {
         }
     }
 
+    fn draw_profile(&self, buf: &mut Buffer, area: Rect) {
+        let segments = &self.event.metrics.profile;
+        let total: f64 = segments.iter().map(|s| s.0).sum();
+        if total <= 0. || area.height == 0 || area.width == 0 {
+            return;
+        }
+        let mut elapsed = 0.;
+        let mut x = area.x;
+        let mut index = 0;
+        let mut row = 0;
+        for block in &self.script.blocks {
+            let header = block.reps.is_some() && self.range().contains(&row);
+            row += usize::from(block.reps.is_some());
+            for _ in 0..block.count() {
+                for step in 0..block.steps.len() {
+                    let Some(seg) = segments.get(index) else {
+                        return;
+                    };
+                    elapsed += seg.0;
+                    index += 1;
+                    let spare = usize::from(area.width).saturating_sub(segments.len());
+                    let end = if spare > 0 {
+                        area.x + index as u16 + (elapsed / total * spare as f64).round() as u16
+                    } else {
+                        area.x + (elapsed / total * f64::from(area.width)).round() as u16
+                    };
+                    let rect = Rect::new(x, area.y, end.saturating_sub(x), area.height);
+                    profile(buf, rect, std::slice::from_ref(seg));
+                    if header || self.range().contains(&(row + step)) {
+                        buf.set_style(rect, Style::new().bg(TINT));
+                        if x < end && area.y > 0 {
+                            buf[(x + (end - x) / 2, area.y)]
+                                .set_symbol("◆")
+                                .set_fg(ACCENT);
+                        }
+                        for col in x..end {
+                            buf[(col, area.bottom() - 1)]
+                                .set_style(Style::new().add_modifier(Modifier::UNDERLINED));
+                        }
+                    }
+                    x = end;
+                }
+            }
+            row += block.steps.len()
+        }
+    }
     /// Time, distance and load, with what they were.
     fn totals(&self) -> Line<'static> {
         let (old, new) = (&self.base.metrics, &self.event.metrics);
@@ -483,6 +775,9 @@ impl Editor {
             }
             spans.push(Span::styled(new, Style::new().fg(PLAN).bold()));
         }
+        let easy = clock(new.zones[..2].iter().sum());
+        let hard = clock(new.zones[2..].iter().sum());
+        spans.push(Span::styled(format!(" · {easy} easy · {hard} hard"), MUTED));
         Line::from(spans)
     }
 }
@@ -621,6 +916,36 @@ mod tests {
         assert_eq!(e.event.description, "- 45m 70-75% Pace 71% HR");
     }
 
+    #[test]
+    fn blocks_and_numeric_edits() {
+        let mut e = editor("Easy", STEADY);
+        press(&mut e, "3+.");
+        assert_eq!(e.event.metrics.secs, 2160.);
+        press(&mut e, "a-vk4r");
+        assert_eq!(e.script.blocks[0].count(), 4);
+        assert_eq!(e.rows().len(), 3);
+        press(&mut e, "yp");
+        assert_eq!(e.rows().len(), 6);
+        press(&mut e, "K");
+        assert_eq!(e.at, 0);
+        press(&mut e, "jJ");
+        assert!(e.event.description.starts_with("\n4x\n- 35m"));
+        press(&mut e, "Ggg");
+        assert_eq!(e.at, 0);
+        press(&mut e, "A");
+        assert_eq!(e.rows().len(), 7);
+        press(&mut e, "vjd");
+        assert_eq!(e.rows().len(), 7);
+    }
+    #[test]
+    fn deleting_all_children_removes_repeat_heading() {
+        let mut e = editor("Sub-T 2x12m", SUB_T);
+        press(&mut e, "jvjd");
+        assert!(!e.event.description.contains("2x"));
+        assert_eq!(e.rows().len(), 2);
+        press(&mut e, "u");
+        assert_eq!(e.event.description, SUB_T);
+    }
     #[test]
     fn steps_come_go_and_repeat() {
         let mut e = editor("Easy 30m", STEADY);
