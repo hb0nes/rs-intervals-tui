@@ -320,6 +320,7 @@ impl Help {
                 ("Run · mark range / zoom / clear", "Space / z / Esc"),
                 ("Run · select lap / switch session", "j k / Tab"),
                 ("Picker · navigate / accept", "Ctrl-J K / Enter"),
+                ("Picker · source / filter / favourite", "Tab / Ctrl-F / *"),
             ]
             .into_iter()
             .map(|(a, b)| (a.into(), b.into())),

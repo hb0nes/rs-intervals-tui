@@ -78,6 +78,7 @@ pub struct View {
     pub mode: Mode,
     /// The workout library, once it is here, and how fetching it goes.
     pub library: Option<Vec<Folder>>,
+    pub collection: crate::library::Collection,
     pub fetch: Refresh,
     /// The library folder saved to last.
     pub folder: Option<String>,
@@ -125,6 +126,7 @@ impl View {
             last: None,
             mode: Mode::Normal,
             library: None,
+            collection: Default::default(),
             fetch: Refresh::Requested,
             folder: None,
             job: None,
@@ -753,6 +755,10 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
         let mut terminal = ratatui::try_init()?;
         let api = Arc::new(api);
         let mut view = View::new(report, Settings::load());
+        match crate::library::Collection::load(&view.base.athlete, &view.base.zones) {
+            Ok(c) => view.collection = c,
+            Err(e) => view.notice = Some(format!("Local templates unavailable · {e}")),
+        }
         let mut checkpoint = match journal::path()
             .ok_or_else(|| io::Error::other("no state folder"))
             .and_then(|p| {
@@ -850,6 +856,11 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                             file.store(&Default::default())?;
                         }
                         break;
+                    }
+                    if view.collection.dirty
+                        && let Err(e) = view.collection.store(&view.base.athlete)
+                    {
+                        view.notice = Some(format!("Could not save local templates · {e}"));
                     }
                     if view.settings != before {
                         // Unsaved, the choice still holds for this session.
@@ -1424,6 +1435,28 @@ mod tests {
         assert_eq!(names(&view), ["Sub-T 4x6m", "Easy 32m"]);
     }
 
+    #[test]
+    fn picker_filters_and_keeps_copies_independent() {
+        let mut v = drafting();
+        v.shelve(Ok(crate::library::tests::library()));
+        type_keys(&mut v, "oeasy*");
+        assert!(draw(&v).contains("★"));
+        v.press(key(KeyCode::Tab));
+        v.press(key(KeyCode::Tab));
+        assert!(draw(&v).contains("Favourites") && draw(&v).contains("Easy 45m"));
+        type_keys(&mut v, "\no");
+        v.press(key(KeyCode::Tab));
+        assert!(draw(&v).contains("Recent") && draw(&v).contains("Easy 45m"));
+        v.press(key(KeyCode::BackTab));
+        let filter = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        v.press(filter);
+        assert!(!draw(&v).contains("Hills"));
+        v.press(filter);
+        assert!(draw(&v).contains("Hills") && !draw(&v).contains("Easy 45m"));
+        v.press(filter);
+        v.press(key(KeyCode::BackTab));
+        assert!(draw(&v).contains("Calendar") && draw(&v).contains("Easy 50m"));
+    }
     #[test]
     fn saving_asks_for_a_name_a_folder_and_whether_to_replace() {
         use crate::library::Place;

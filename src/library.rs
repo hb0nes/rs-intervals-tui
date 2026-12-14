@@ -8,7 +8,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::{fs, io, path::PathBuf};
 use tui_input::Input;
 use uuid::Uuid;
 
@@ -74,8 +75,71 @@ pub struct Saving {
     pub place: Place,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+pub struct Collection {
+    recent: Vec<PlanEvent>,
+    favourites: Vec<PlanEvent>,
+    #[serde(skip)]
+    pub dirty: bool,
+}
+impl Collection {
+    fn path(athlete: &str) -> io::Result<PathBuf> {
+        if athlete.is_empty()
+            || !athlete
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(io::Error::other("missing athlete ID"));
+        }
+        let path = crate::journal::path().ok_or_else(|| io::Error::other("no state folder"))?;
+        Ok(path.with_file_name(format!("templates-{athlete}.json")))
+    }
+    pub fn load(athlete: &str, zones: &Zones) -> io::Result<Self> {
+        let mut data: Self = match fs::read(Self::path(athlete)?) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        for event in data.recent.iter_mut().chain(&mut data.favourites) {
+            let script = Script::parse(&event.description);
+            if !script.blocks.is_empty() {
+                event.metrics = zones.measure(&script.steps());
+            }
+        }
+        Ok(data)
+    }
+    pub fn store(&mut self, athlete: &str) -> io::Result<()> {
+        let path = Self::path(athlete)?;
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        let f = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(f.as_file(), self)?;
+        f.persist(path)?;
+        self.dirty = false;
+        Ok(())
+    }
+    fn remember(&mut self, event: &PlanEvent) {
+        self.recent.retain(|e| !e.same_workout(event));
+        self.recent.insert(0, event.clone());
+        self.recent.truncate(12);
+        self.dirty = true;
+    }
+    fn star(&mut self, event: &PlanEvent) {
+        if let Some(i) = self.favourites.iter().position(|e| e.same_workout(event)) {
+            self.favourites.remove(i);
+        } else {
+            self.favourites.insert(0, event.clone());
+        }
+        self.dirty = true;
+    }
+}
+const SOURCES: [&str; 4] = ["Library", "Recent", "Favourites", "Calendar"];
+const TARGETS: [&str; 3] = ["All", "Pace", "Power"];
 /// The list `o` opens.
 pub struct Picker {
+    source: usize,
+    target: usize,
+    scroll: usize,
     input: Input,
     at: usize,
     /// Where the cursor was, which is where the workout goes.
@@ -151,21 +215,59 @@ impl View {
     }
 
     /// The templates that match what was typed; `None` stands for an empty workout.
-    fn found(&self, text: &str) -> Vec<Option<(&str, &PlanEvent)>> {
-        let mut all: Vec<_> = self.templates().into_iter().map(Some).collect();
-        all.push(None);
-        let name = |t: &Option<(&str, &PlanEvent)>| match t {
+    fn found(&self, picker: &Picker) -> Vec<Option<(String, &PlanEvent)>> {
+        let text = picker.input.value();
+        let mut all: Vec<_> = match picker.source {
+            0 => self
+                .templates()
+                .into_iter()
+                .map(|(folder, event)| Some((folder.to_string(), event)))
+                .collect(),
+            1 | 2 => {
+                let events = if picker.source == 1 {
+                    &self.collection.recent
+                } else {
+                    &self.collection.favourites
+                };
+                events
+                    .iter()
+                    .map(|e| Some((SOURCES[picker.source].into(), e)))
+                    .collect()
+            }
+            _ => {
+                let mut events: Vec<_> = self.base.events.iter().collect();
+                events.sort_by_key(|e| std::cmp::Reverse(e.start));
+                events
+                    .into_iter()
+                    .map(|e| Some((e.start.format("%a %d %b").to_string(), e)))
+                    .collect()
+            }
+        };
+        all.retain(|item| {
+            item.as_ref().is_some_and(|(_, e)| match picker.target {
+                1 => e.metrics.steps.iter().any(|s| s.pace.is_some()),
+                2 => uses_power(&Script::parse(&e.description).steps()),
+                _ => true,
+            })
+        });
+        if picker.source == 0 && picker.target == 0 {
+            all.push(None);
+        }
+        let name = |t: &Option<(String, &PlanEvent)>| match t {
             Some((folder, event)) => format!("{} {folder}", event.name),
             None => EMPTY.into(),
         };
         let found = palette::find(text, all.iter().map(name));
-        found.into_iter().map(|i| all[i]).collect()
+        found.into_iter().map(|i| all[i].clone()).collect()
     }
 
     pub fn pick_template(&mut self) {
         self.selection = None;
         self.want_library();
         self.mode = Mode::Pick(Picker {
+            source: 0,
+            target: 0,
+            scroll: 0,
             input: Input::default(),
             at: 0,
             from: self.at(),
@@ -176,7 +278,7 @@ impl View {
 
     /// The workout the picked template would become.
     fn template(&self, picker: &Picker) -> Option<PlanEvent> {
-        let (_, event) = (*self.found(picker.input.value()).get(picker.at)?)?;
+        let (_, event) = self.found(picker).get(picker.at)?.clone()?;
         Some(PlanEvent {
             start: picker.from.date.into(),
             ..copy(event, picker.key)
@@ -200,7 +302,7 @@ impl View {
             return;
         };
         let stop = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-        let found = self.found(picker.input.value());
+        let found = self.found(picker);
         let (n, empty) = (found.len(), matches!(found.get(picker.at), Some(None)));
         let (from, event) = (picker.from, self.template(picker));
         if stop || matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
@@ -212,39 +314,82 @@ impl View {
             self.redraft();
             self.return_to(from);
             match event {
-                Some(event) if enter => self.keep(event),
+                Some(event) if enter => {
+                    self.collection.remember(&event);
+                    self.keep(event)
+                }
                 _ if enter && empty => self.start_empty(),
                 _ => {}
             }
             return;
         }
         if let Mode::Pick(picker) = &mut self.mode {
-            if let Some(at) = palette::moved(key, Some(picker.at), n) {
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                picker.source = (picker.source + if key.code == KeyCode::Tab { 1 } else { 3 }) % 4;
+                picker.at = 0;
+            } else if control && key.code == KeyCode::Char('f') {
+                picker.target = (picker.target + 1) % 3;
+                picker.at = 0;
+            } else if key.code == KeyCode::Char('*') {
+                if let Some(e) = event {
+                    self.collection.star(&e);
+                    if picker.source == 2 {
+                        picker.at = picker.at.min(n.saturating_sub(2));
+                    }
+                }
+            } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                picker.scroll = picker
+                    .scroll
+                    .saturating_add_signed(if key.code == KeyCode::PageUp { -3 } else { 3 });
+                return;
+            } else if let Some(at) = palette::moved(key, Some(picker.at), n) {
                 picker.at = at;
             } else {
                 type_into(&mut picker.input, key);
                 picker.at = 0;
             }
+            picker.scroll = 0;
         }
         self.preview_template();
     }
 
     pub fn draw_picker(&self, picker: &Picker, buf: &mut Buffer, area: Rect) {
-        let found = self.found(picker.input.value());
+        let found = self.found(picker);
         let templates = self.templates();
-        let height = templates.len() as u16 + 1 + 4;
+        let steps = found
+            .get(picker.at)
+            .and_then(|item| item.as_ref())
+            .map_or(0, |(_, e)| {
+                e.description
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            });
+        let wanted = (steps as u16).clamp(1, 8) + 1;
+        let height = (found.len() as u16).clamp(1, 14) + 4 + wanted;
         let day = picker.from.date.format("%a %m-%d");
-        let title = format!("New workout · {day}");
-        let keys = "↑/↓ pick · Enter add · Esc back";
+        let title = format!(
+            "New workout · {day} · {} · {} · {}/{}",
+            SOURCES[picker.source],
+            TARGETS[picker.target],
+            (picker.at + 1).min(found.len()),
+            found.len()
+        );
+        let keys = "Tab source · Ctrl-F filter · * favourite · PgDn steps · Enter add · Esc";
         // The state of the library takes a line of its own.
-        let note = match (&self.fetch, &self.library) {
-            (Refresh::Failed(err), _) => Some(Span::styled(err.clone(), HARD)),
-            (_, None) => Some(Span::styled("Loading your library…", MUTED)),
-            (_, Some(_)) if templates.is_empty() => Some(Span::styled(
-                "Your Intervals.icu library is empty · S saves the workout under the cursor",
-                MUTED,
-            )),
-            _ => None,
+        let note = if picker.source != 0 {
+            None
+        } else {
+            match (&self.fetch, &self.library) {
+                (Refresh::Failed(err), _) => Some(Span::styled(err.clone(), HARD)),
+                (_, None) => Some(Span::styled("Loading your library…", MUTED)),
+                (_, Some(_)) if templates.is_empty() => Some(Span::styled(
+                    "Your Intervals.icu library is empty · S saves the workout under the cursor",
+                    MUTED,
+                )),
+                _ => None,
+            }
         };
         let extra = 2 * u16::from(note.is_some());
         let inner = sheet::frame(buf, area, (&title, keys), height + extra);
@@ -258,9 +403,56 @@ impl View {
         if let Some(note) = note {
             Paragraph::new(note).render(line(inner.bottom() - 1), buf);
         }
-        let room = usize::from(inner.height - 2 - extra);
+        let preview = inner.height.saturating_sub(extra + 3).min(wanted);
+        let room = usize::from(inner.height - 2 - extra - preview);
+        if preview >= 2
+            && let Some(Some((_, event))) = found.get(picker.at)
+        {
+            let top = inner.bottom() - extra - preview;
+            let hard = clock(event.metrics.zones[2..].iter().sum());
+            let starred = self
+                .collection
+                .favourites
+                .iter()
+                .any(|e| e.same_workout(event));
+            let star = if starred { "★" } else { "◇" };
+            let mut lines: Vec<_> = event
+                .description
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if lines.is_empty() {
+                lines.push("No structured steps");
+            }
+            let start = picker
+                .scroll
+                .min(lines.len().saturating_sub(usize::from(preview - 1)));
+            let effort = if uses_power(&Script::parse(&event.description).steps()) {
+                String::from("Power · hard time unknown")
+            } else {
+                format!("{hard} hard")
+            };
+            let header = format!(
+                "{star} {} · {effort} · {}/{} lines",
+                event.name,
+                start + 1,
+                lines.len()
+            );
+            Paragraph::new(Line::styled(header, ORANGE)).render(line(top), buf);
+            for (i, l) in lines
+                .iter()
+                .skip(start)
+                .take(usize::from(preview - 1))
+                .enumerate()
+            {
+                Paragraph::new(*l).render(line(top + 1 + i as u16), buf);
+            }
+        }
         let top = (picker.at + 1).saturating_sub(room);
-        let names = templates.iter().map(|(_, e)| Line::raw(&e.name).width());
+        let names = found
+            .iter()
+            .flatten()
+            .map(|(_, e)| Line::raw(&e.name).width());
         let widest = names.max().unwrap_or(0) as u16;
         for (i, template) in found.iter().enumerate().skip(top).take(room) {
             let place = line(inner.y + 2 + (i - top) as u16);
@@ -274,7 +466,14 @@ impl View {
             }
         }
         if found.is_empty() {
-            let none = Line::styled("Nothing by that name", MUTED);
+            let none = Line::styled(
+                match picker.source {
+                    1 => "No recent matches · add from the library",
+                    2 => "No favourites here · * saves a template",
+                    _ => "Nothing by that name",
+                },
+                MUTED,
+            );
             Paragraph::new(none).render(line(inner.y + 2), buf);
         }
     }
