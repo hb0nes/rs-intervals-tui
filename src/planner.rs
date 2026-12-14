@@ -1,5 +1,6 @@
 //! Editing the plan from the dashboard: the draft, its keys, and sending it.
 
+use chrono::{Datelike, NaiveDate, TimeDelta};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -32,7 +33,38 @@ pub enum Mode {
     Review(Review),
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
+    Carry(Carry),
 }
+
+/// Workouts picked up with `m`, drawn where they would land.
+pub struct Carry {
+    events: Vec<PlanEvent>,
+    days: i64,
+    /// Where they were picked up.
+    from: At,
+}
+
+/// Days from `anchor` to the cursor; whole weeks for `V`.
+#[derive(Clone, Copy)]
+pub struct Selection {
+    anchor: usize,
+    weeks: bool,
+}
+
+/// Workouts taken with `y` or `d`, each with its distance in days from `start`.
+pub struct Register {
+    weeks: bool,
+    start: NaiveDate,
+    events: Vec<PlanEvent>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Repeat {
+    Delete,
+    Paste,
+}
+
+const PAST: &str = "Past the loaded weeks · start with a higher week count";
 
 pub struct Review {
     at: usize,
@@ -65,6 +97,17 @@ pub struct Sent {
 /// "1 change", "2 changes".
 pub fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Arrow keys as the letters that move the same way.
+pub fn letter(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Left => KeyCode::Char('h'),
+        KeyCode::Right => KeyCode::Char('l'),
+        KeyCode::Up => KeyCode::Char('k'),
+        KeyCode::Down => KeyCode::Char('j'),
+        other => other,
+    }
 }
 
 /// Types a key into a text field.
@@ -109,6 +152,42 @@ impl View {
         true
     }
 
+    /// Keys that edit the plan; false leaves the key to the dashboard.
+    pub fn press_plan(&mut self, code: KeyCode) -> bool {
+        let KeyCode::Char(c) = code else {
+            return code == KeyCode::Esc && self.selection.take().is_some();
+        };
+        match c {
+            'u' => self.travel(true),
+            ':' => self.mode = Mode::Command(Input::default()),
+            'W' => self.review(false),
+            _ if self.focus > DAYS => return false,
+            'h' | 'j' | 'k' | 'l' | 'H' | 'L' if self.selection.is_some() => self.extend(c),
+            'v' | 'V' => {
+                let weeks = c == 'V' || self.focus != DAYS;
+                self.selection = match self.selection {
+                    Some(s) if s.weeks == weeks => None,
+                    Some(s) => Some(Selection { weeks, ..s }),
+                    None => Some(Selection {
+                        anchor: self.day,
+                        weeks,
+                    }),
+                };
+            }
+            'y' => self.yank(),
+            'd' => self.delete(),
+            'p' => self.paste(),
+            'm' => self.pick_up(),
+            '.' => match self.last {
+                Some(Repeat::Delete) => self.delete(),
+                Some(Repeat::Paste) => self.paste(),
+                None => self.notice = Some("Nothing to repeat".into()),
+            },
+            _ => return false,
+        }
+        true
+    }
+
     /// Keys for whatever is open over the dashboard; false ends the program.
     pub fn press_mode(&mut self, key: KeyEvent) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -146,8 +225,231 @@ impl View {
                 _ if stop => self.mode = Mode::Normal,
                 _ => {}
             },
+            Mode::Carry(_) => match letter(key.code) {
+                KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.carry(c),
+                KeyCode::Enter => self.drop_carried(),
+                KeyCode::Esc | KeyCode::Char('q') => self.put_back(),
+                _ if stop => self.put_back(),
+                _ => {}
+            },
         }
         true
+    }
+
+    /// Days a movement key stands for in the panel the cursor is in.
+    fn stride(&self, c: char, weeks: bool) -> i64 {
+        let sign = if matches!(c, 'h' | 'k' | 'H') { -1 } else { 1 };
+        let days = match c {
+            _ if weeks || self.focus != DAYS => 7,
+            'H' | 'L' => 7,
+            'j' | 'k' if self.settings.cards => self.columns.clamp(1, 7) as i64,
+            _ => 1,
+        };
+        sign * days
+    }
+
+    fn extend(&mut self, c: char) {
+        let weeks = self.selection.is_some_and(|s| s.weeks);
+        let day = self.day as i64 + self.stride(c, weeks);
+        if let Ok(day) = usize::try_from(day)
+            && day < self.report.days.len()
+        {
+            self.go(day);
+        }
+        self.show();
+    }
+
+    /// Scrolls to the cursor.
+    fn show(&mut self) {
+        self.reveal = Some(if self.focus == 0 {
+            Reveal::Week
+        } else {
+            Reveal::Panel
+        });
+    }
+
+    /// First and last selected day; without a selection the cursor's day, or its week on the
+    /// overview.
+    pub fn span(&self) -> (usize, usize) {
+        let anchor = self.selection.map_or(self.day, |s| s.anchor);
+        let (a, b) = (anchor.min(self.day), anchor.max(self.day));
+        if self.focus != DAYS || self.selection.is_some_and(|s| s.weeks) {
+            (a / 7 * 7, b / 7 * 7 + 6)
+        } else {
+            (a, b)
+        }
+    }
+
+    fn yank(&mut self) {
+        let (open, locked) = self.targets();
+        let keys: Vec<PlanKey> = open.into_iter().chain(locked).collect();
+        self.notice = Some(match self.take(&keys) {
+            0 => "No planned workout here".into(),
+            1 => format!("Yanked {}", self.name(keys[0])),
+            n => format!("Yanked {n} workouts"),
+        });
+        self.selection = None;
+    }
+
+    /// Fills the register, unless there is nothing to take.
+    fn take(&mut self, keys: &[PlanKey]) -> usize {
+        let events: Vec<PlanEvent> = keys.iter().filter_map(|&k| self.planned(k)).collect();
+        let count = events.len();
+        if count > 0 {
+            self.register = Some(Register {
+                weeks: self.focus != DAYS || self.selection.is_some_and(|s| s.weeks),
+                start: self.report.date(self.span().0),
+                events,
+            });
+        }
+        count
+    }
+
+    /// A workout as drafted.
+    fn planned(&self, key: PlanKey) -> Option<PlanEvent> {
+        self.draft.event(&self.base.events, key).cloned()
+    }
+
+    fn name(&self, key: PlanKey) -> String {
+        self.planned(key).map_or(String::new(), |e| e.name)
+    }
+
+    /// Adds the register next to what is there: from the cursor's day on, or weekday to weekday
+    /// when whole weeks were taken or the cursor is on one.
+    fn paste(&mut self) {
+        let Some(register) = &self.register else {
+            self.notice = Some("Nothing yanked".into());
+            return;
+        };
+        let monday = self.day / 7 * 7;
+        let start = if register.weeks {
+            monday
+        } else if self.focus != DAYS {
+            monday + register.start.weekday().num_days_from_monday() as usize
+        } else {
+            self.day
+        };
+        let shift = self.report.date(start) - register.start;
+        let edits: Vec<Edit> = register
+            .events
+            .iter()
+            .map(|event| {
+                let key = PlanKey::New(Uuid::new_v4());
+                let start = event.start + shift;
+                (
+                    key,
+                    Some(PlanEvent {
+                        start,
+                        ..copy(event, key)
+                    }),
+                )
+            })
+            .collect();
+        if !self.fits(&edits) {
+            self.notice = Some(PAST.into());
+            return;
+        }
+        // The cursor stays where the paste began, so pasting again lands on the same days.
+        let first = edits[0].0;
+        let here = start == self.day && register.events[0].day() == register.start;
+        self.notice = Some(match edits.len() {
+            1 => format!("Pasted {}", register.events[0].name),
+            n => format!("Pasted {n} workouts"),
+        });
+        self.edit(edits);
+        if here {
+            self.seek(first);
+        }
+        self.last = Some(Repeat::Paste);
+        self.selection = None;
+    }
+
+    /// Whether every workout lands on a loaded day.
+    fn fits(&self, edits: &[Edit]) -> bool {
+        edits
+            .iter()
+            .filter_map(|(_, event)| event.as_ref())
+            .all(|event| self.report.day_index(event.day()).is_some())
+    }
+
+    /// Puts the cursor on a workout; on the overview the week is enough.
+    fn seek(&mut self, key: PlanKey) {
+        let found = self
+            .report
+            .calendar
+            .iter()
+            .enumerate()
+            .find_map(|(i, day)| {
+                let plan = day.plans.iter().position(|p| p.key == key)?;
+                let pair = day.pairs().iter().position(|p| p.1 == Some(plan))?;
+                Some((i, pair))
+            });
+        if let Some((day, pair)) = found {
+            (self.day, self.pair) = (day, pair);
+        }
+        self.show();
+    }
+
+    fn pick_up(&mut self) {
+        let (keys, locked) = self.targets();
+        self.notice = self.skipped(keys.len(), locked.len());
+        let events: Vec<PlanEvent> = keys.iter().filter_map(|&k| self.planned(k)).collect();
+        if !events.is_empty() {
+            let from = self.at();
+            self.selection = None;
+            self.mode = Mode::Carry(Carry {
+                events,
+                days: 0,
+                from,
+            });
+        }
+    }
+
+    fn carry(&mut self, c: char) {
+        let step = self.stride(c, false);
+        let Mode::Carry(carry) = &self.mode else {
+            return;
+        };
+        let days = carry.days + step;
+        let edits = carry.edits(days);
+        if !self.fits(&edits) {
+            self.notice = Some(PAST.into());
+            return;
+        }
+        let first = edits[0].0;
+        let mut preview = self.draft.clone();
+        preview.apply(carry.from, &self.base.events, edits);
+        self.report = self.base.drafted(&preview.changes);
+        if let Mode::Carry(carry) = &mut self.mode {
+            carry.days = days;
+        }
+        self.seek(first);
+    }
+
+    fn drop_carried(&mut self) {
+        let Mode::Carry(carry) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        let edits = carry.edits(carry.days);
+        let first = edits[0].0;
+        self.draft.apply(carry.from, &self.base.events, edits);
+        self.redraft();
+        self.seek(first);
+    }
+
+    fn put_back(&mut self) {
+        if let Mode::Carry(carry) = std::mem::take(&mut self.mode) {
+            self.redraft();
+            self.return_to(carry.from);
+        }
+    }
+
+    fn return_to(&mut self, at: At) {
+        if let Some(day) = self.report.day_index(at.date) {
+            (self.day, self.pair) = (day, at.pair);
+        }
+        self.clamp();
+        self.show();
     }
 
     fn command(&mut self, command: &str) -> bool {
@@ -327,19 +629,15 @@ impl View {
         }
     }
 
-    /// The planned workouts an operation works on: the one under the cursor, or on the overview
-    /// the whole week. Finished ones are only counted.
-    fn targets(&self) -> (Vec<PlanKey>, usize) {
-        let days = if self.focus == DAYS {
-            self.day..self.day + 1
-        } else {
-            let monday = self.day / 7 * 7;
-            monday..monday + 7
-        };
+    /// The planned workouts an operation works on, and those it leaves alone because they have
+    /// been run: the selection, the one under the cursor, or on the overview the whole week.
+    fn targets(&self) -> (Vec<PlanKey>, Vec<PlanKey>) {
+        let single = self.focus == DAYS && self.selection.is_none();
+        let (first, last) = self.span();
         let mut plans: Vec<&Planned> = Vec::new();
-        for day in &self.report.calendar[days] {
+        for day in &self.report.calendar[first..=last] {
             let pair = day.pairs().get(self.pair).and_then(|p| p.1);
-            let picked = |i: usize| self.focus != DAYS || pair == Some(i);
+            let picked = |i: usize| !single || pair == Some(i);
             plans.extend(
                 (day.plans.iter().enumerate())
                     .filter(|&(i, p)| p.mark != Mark::Deleted && picked(i))
@@ -347,19 +645,32 @@ impl View {
             );
         }
         let (locked, open): (Vec<&Planned>, _) = plans.into_iter().partition(|p| p.locked);
-        (open.iter().map(|p| p.key).collect(), locked.len())
+        let keys = |plans: Vec<&Planned>| plans.iter().map(|p| p.key).collect();
+        (keys(open), keys(locked))
     }
 
-    pub fn delete(&mut self) {
-        let (keys, locked) = self.targets();
-        self.edit(keys.iter().map(|&key| (key, None)).collect());
-        self.notice = match (keys.len(), locked) {
+    /// Says what an operation had to leave alone.
+    fn skipped(&self, open: usize, locked: usize) -> Option<String> {
+        let single = self.focus == DAYS && self.selection.is_none();
+        match (open, locked) {
             (0, 0) => Some("No planned workout here".into()),
-            (0, 1) if self.focus == DAYS => Some("Already run, so it's locked".into()),
+            (0, 1) if single => Some("Already run, so it's locked · y still copies it".into()),
             (_, 0) => None,
             (_, 1) => Some("1 already run, left as it is".into()),
             (_, n) => Some(format!("{n} already run, left as they are")),
-        };
+        }
+    }
+
+    fn delete(&mut self) {
+        let (keys, locked) = self.targets();
+        self.notice = self.skipped(keys.len(), locked.len());
+        if keys.is_empty() {
+            return;
+        }
+        self.take(&keys);
+        self.edit(keys.iter().map(|&key| (key, None)).collect());
+        self.last = Some(Repeat::Delete);
+        self.selection = None;
     }
 
     fn at(&self) -> At {
@@ -395,15 +706,9 @@ impl View {
             self.notice = Some(format!("Nothing to {}", if undo { "undo" } else { "redo" }));
             return;
         };
-        if let Some(day) = self.report.day_index(at.date) {
-            (self.day, self.pair) = (day, at.pair);
-        }
         self.redraft();
-        self.reveal = Some(if self.focus == 0 {
-            Reveal::Week
-        } else {
-            Reveal::Panel
-        });
+        self.return_to(at);
+        self.selection = None;
     }
 
     /// The footer's lines about the plan: the draft, then whatever is being asked or typed.
@@ -425,8 +730,21 @@ impl View {
         match &self.mode {
             Mode::Normal => match &self.notice {
                 Some(notice) => lines.push(Line::from(bold(format!(" {notice}")))),
+                None if self.selection.is_some() => lines.push(self.selected()),
                 None => return (lines, true),
             },
+            Mode::Carry(carry) => {
+                let what = match &carry.events[..] {
+                    [one] => one.name.clone(),
+                    more => count(more.len(), "workout"),
+                };
+                let mut spans = vec![bold(format!(" Moving {what} "))];
+                spans.push(Span::raw(match &self.notice {
+                    Some(notice) => format!(" {notice}"),
+                    None => " hjkl HL carry · Enter drop · Esc put back".into(),
+                }));
+                lines.push(Line::from(spans));
+            }
             Mode::Quit => lines.push(Line::from(vec![
                 bold(format!(" {} ", count(changes, "unsent change"))),
                 Span::raw(" w send · d discard · Esc stay"),
@@ -439,6 +757,20 @@ impl View {
             _ => lines.push(Line::raw("")),
         }
         (lines, false)
+    }
+
+    fn selected(&self) -> Line<'static> {
+        let (first, last) = self.span();
+        let days = last + 1 - first;
+        let size = if self.selection.is_some_and(|s| s.weeks) {
+            count(days / 7, "week")
+        } else {
+            count(days, "day")
+        };
+        Line::from(vec![
+            Span::styled(format!(" {size} selected "), Style::new().fg(ORANGE).bold()),
+            Span::raw(" hjkl HL extend · y yank · d delete · m move · Esc drop"),
+        ])
     }
 
     /// What the draft does to the week under the cursor.
@@ -527,6 +859,18 @@ impl View {
 fn next_conflict(rows: &[(Option<PlanKey>, Row)], conflicts: &Conflicts) -> Option<usize> {
     rows.iter()
         .position(|(key, _)| key.is_some_and(|k| conflicts.contains_key(&k)))
+}
+
+impl Carry {
+    fn edits(&self, days: i64) -> Vec<Edit> {
+        let shift = TimeDelta::days(days);
+        let moved = |event: &PlanEvent| PlanEvent {
+            start: event.start + shift,
+            ..event.clone()
+        };
+        let edit = |event: &PlanEvent| (event.key, Some(moved(event)));
+        self.events.iter().map(edit).collect()
+    }
 }
 
 /// The same workout as a fresh, unlocked plan of its own.

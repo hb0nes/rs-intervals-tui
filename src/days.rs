@@ -27,11 +27,22 @@ const SLOTS: usize = 8;
 pub struct Pick {
     pub day: usize,
     pub pair: usize,
+    /// First and last day of a selection around the cursor.
+    pub span: Option<(usize, usize)>,
+}
+
+impl Pick {
+    pub fn spans(&self, day: usize) -> bool {
+        self.span.is_some_and(|(a, b)| (a..=b).contains(&day))
+    }
 }
 
 impl From<usize> for Pick {
     fn from(day: usize) -> Self {
-        Self { day, pair: 0 }
+        Self {
+            day,
+            ..Self::default()
+        }
     }
 }
 
@@ -399,6 +410,7 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
             Style::new()
         };
         let mark = if is_today { "›" } else { " " };
+        let first_row = y;
         put(
             buf,
             x0 - 1,
@@ -490,6 +502,10 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
                 highlight(buf, first_row, y);
             }
         }
+        if pick.is_some_and(|p| p.spans(i)) {
+            let rows = Rect::new(inner.x, first_row, inner.width, y - first_row);
+            buf.set_style(rows, TINT_STYLE);
+        }
     }
     let week_data = &report.weeks[week];
     let pair = |label: &str, actual: String, plan: String| {
@@ -569,9 +585,11 @@ fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, pick: Option
         } else {
             let i = 7 * week + slot;
             day_card(report, i, rect, buf, pick);
-            // The selected day is tinted, with a bar in the gutter to its left.
-            if pick.is_some_and(|p| p.day == i) {
+            // The picked day is tinted, with a bar in the gutter to its left.
+            if pick.is_some_and(|p| p.day == i || p.spans(i)) {
                 buf.set_style(rect, TINT_STYLE);
+            }
+            if pick.is_some_and(|p| p.day == i) {
                 for y in rect.y..rect.bottom() {
                     buf[(rect.x - 1, y)].set_symbol("┃").set_fg(ACCENT);
                 }
@@ -996,7 +1014,11 @@ mod tests {
         for (cards, pair) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
             let area = Rect::new(0, 0, 85, height(&report, 85, cards));
             let mut buf = Buffer::empty(area);
-            let pick = Pick { day: 11, pair };
+            let pick = Pick {
+                day: 11,
+                pair,
+                span: None,
+            };
             render(&report, area, &mut buf, Some(pick), cards);
             let plain = text(&buf, false);
             let rows: Vec<&str> = plain.lines().collect();

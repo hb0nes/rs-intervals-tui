@@ -112,7 +112,7 @@ pub fn week_row(width: u16, week: usize) -> u16 {
     1 + u16::from(width >= TABLE) + week as u16 * row_height(width)
 }
 
-fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
+fn overview(report: &Report, area: Rect, buf: &mut Buffer, pick: Option<Pick>) {
     let block = panel("Weekly overview");
     let inner = block.inner(area);
     block.render(area, buf);
@@ -131,7 +131,8 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
                 Span::styled(format!("{projected}{} {name}", signed(c.form())), color),
             )
         });
-        let selected = day.is_some_and(|d| d / 7 == i);
+        let selected = pick.is_some_and(|p| p.day / 7 == i);
+        let spanned = pick.is_some_and(|p| p.spans(7 * i));
         let label = format!(
             "{}{}",
             if selected {
@@ -190,6 +191,8 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
         };
         if selected {
             row.style(Style::new().fg(ACCENT).bg(TINT).bold())
+        } else if spanned {
+            row.style(Style::new().bg(TINT))
         } else if Some(i) == report.current {
             row.style(Style::new().fg(ACTUAL).bold())
         } else {
@@ -550,7 +553,7 @@ fn draw_panel(
     let graph = settings.graph;
     let day = pick.map(|p| p.day);
     match panel {
-        0 => overview(report, area, buf, day),
+        0 => overview(report, area, buf, pick),
         DAYS => crate::days::render(report, area, buf, pick, settings.cards),
         2 => volume(report, area, buf, "Distance · km", "km", |t| t.km, day),
         3 => volume(report, area, buf, "Moving time · h", "h", |t| t.hours, day),

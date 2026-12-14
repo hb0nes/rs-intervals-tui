@@ -25,7 +25,7 @@ use crate::{
     detail::{self, Cursor, Load},
     draft::{Change, Draft},
     journal,
-    planner::{Job, Mode, Sent},
+    planner::{Job, Mode, Register, Repeat, Selection, Sent, letter},
     settings::Settings,
     sheet::Conflicts,
     ui::{self, ACCENT, DAYS, PANEL_NAMES},
@@ -56,11 +56,11 @@ pub struct View {
     dashboard_top: u16,
     height: u16,
     pub reveal: Option<Reveal>,
-    settings: Settings,
+    pub settings: Settings,
     zoom: Option<Zoom>,
     detail: Option<Detail>,
     /// Cards per row in the Days panel, from the last draw.
-    columns: usize,
+    pub columns: usize,
     pub refresh: Refresh,
     /// The plan as on Intervals.icu, and as the draft leaves it.
     pub base: Report,
@@ -68,6 +68,11 @@ pub struct View {
     pub draft: Draft,
     /// Shown in place of the keys until the next one is pressed.
     pub notice: Option<String>,
+    pub selection: Option<Selection>,
+    /// What `y` and `d` last took, for `p`.
+    pub register: Option<Register>,
+    /// What `.` repeats.
+    pub last: Option<Repeat>,
     pub mode: Mode,
     /// Waiting for the event loop to start it.
     pub job: Option<Job>,
@@ -105,6 +110,9 @@ impl View {
             report,
             draft: Draft::default(),
             notice: None,
+            selection: None,
+            register: None,
+            last: None,
             mode: Mode::Normal,
             job: None,
         }
@@ -153,13 +161,11 @@ impl View {
             self.press_detail(key);
             return true;
         }
-        let code = match key.code {
-            KeyCode::Left => KeyCode::Char('h'),
-            KeyCode::Right => KeyCode::Char('l'),
-            KeyCode::Up => KeyCode::Char('k'),
-            KeyCode::Down => KeyCode::Char('j'),
-            other => other,
-        };
+        let code = letter(key.code);
+        if self.zoom.is_none() && self.press_plan(code) {
+            return true;
+        }
+        self.selection = None;
         match code {
             KeyCode::Tab | KeyCode::BackTab => {
                 let forward = code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
@@ -173,12 +179,6 @@ impl View {
                 self.reveal = Some(Reveal::Panel);
             }
             KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.navigate(c),
-            KeyCode::Char('u') if self.zoom.is_none() => self.travel(true),
-            KeyCode::Char(':') if self.zoom.is_none() => {
-                self.mode = Mode::Command(Default::default());
-            }
-            KeyCode::Char('W') if self.zoom.is_none() => self.review(false),
-            KeyCode::Char('d') if self.focus <= DAYS && self.zoom.is_none() => self.delete(),
             KeyCode::Enter if self.focus == 0 && self.zoom.is_none() => {
                 self.focus = DAYS;
                 self.reveal = Some(Reveal::Panel);
@@ -389,6 +389,9 @@ impl View {
     /// dates when the report starts later, as it does once a new week begins.
     fn replace(&mut self, fresh: Report) {
         let shift = (fresh.weeks[0].start - self.base.weeks[0].start).num_days();
+        if shift != 0 {
+            self.selection = None;
+        }
         self.draft.settle(&fresh.events);
         self.report = fresh.drafted(&self.draft.changes);
         self.base = fresh;
@@ -466,8 +469,10 @@ impl View {
             )
         } else {
             let keys = match self.focus {
-                0 => "j/k weeks · Enter days · d delete",
-                DAYS => "hjkl workouts · H/L weeks · Enter open · d delete",
+                0 => "j/k weeks · Enter days · y yank · d delete · p paste · V select",
+                DAYS => {
+                    "hjkl workouts · H/L weeks · Enter open · y yank · d delete · p paste · m move · v/V select"
+                }
                 2 | 3 => "h/l weeks · Enter zoom",
                 _ => "h/l days · H/L weeks · Enter zoom",
             };
@@ -536,6 +541,7 @@ impl View {
             let pick = Pick {
                 day: self.day,
                 pair: self.pair,
+                span: self.selection.map(|_| self.span()),
             };
             let (mut source, panels) =
                 ui::dashboard(&self.report, width, Some(pick), &self.settings);
@@ -599,15 +605,19 @@ impl View {
 
 /// Lines `text` takes once wrapped at spaces, as `Wrap` does it.
 fn wrapped(text: &str, width: u16) -> u16 {
-    let (mut lines, mut used) = (1, 0);
-    for word in text.split_whitespace() {
+    let (mut lines, mut used, mut space) = (1, 0, 0);
+    for word in text.split(' ') {
         let len = word.chars().count();
-        if used > 0 && used + 1 + len > usize::from(width) {
-            lines += 1;
-            used = len;
-        } else {
-            used += len + usize::from(used > 0);
+        if len > 0 {
+            if used > 0 && used + space + len > usize::from(width) {
+                lines += 1;
+                used = len;
+            } else {
+                used += len + if used > 0 { space } else { 0 };
+            }
+            space = 0;
         }
+        space += 1;
     }
     lines
 }
@@ -886,6 +896,7 @@ mod tests {
         view.press(char_key('d'));
         assert!(footer(&view).contains("locked"), "{}", footer(&view));
         view.press(char_key('j'));
+        view.press(char_key('x'));
         let before = look(&mut view);
         view.press(char_key('d'));
         assert_eq!(view.report.weeks[4].plan.load, 80.0);
@@ -1013,6 +1024,109 @@ mod tests {
         view.checked(Ok(Conflicts::new()));
         view.press(key(KeyCode::Enter));
         assert!(!view.sent(sent(&view, None, 1)), "sent, so it quits");
+    }
+
+    fn type_keys(view: &mut View, keys: &str) {
+        for c in keys.chars() {
+            view.press(match c {
+                '\n' => key(KeyCode::Enter),
+                '\x1b' => key(KeyCode::Esc),
+                c => char_key(c),
+            });
+        }
+    }
+
+    /// Day and name of every planned workout that isn't deleted.
+    fn plans(view: &View) -> Vec<(usize, String)> {
+        let days = view.report.calendar.iter().enumerate();
+        days.flat_map(|(i, d)| d.plans.iter().map(move |p| (i, p)))
+            .filter(|(_, p)| p.mark != crate::draft::Mark::Deleted)
+            .map(|(i, p)| (i, p.session.name.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_yanked_week_lands_weekday_to_weekday_every_time() {
+        let mut view = drafting();
+        (view.focus, view.day) = (0, 28);
+        type_keys(&mut view, "Vyj");
+        assert!(view.selection.is_none(), "a yank ends the selection");
+        let before = plans(&view);
+        type_keys(&mut view, "p.");
+        let mut want = before.clone();
+        for (day, name) in &before {
+            want.extend([(day + 7, name.clone()), (day + 7, name.clone())]);
+        }
+        let (mut got, mut want) = (plans(&view), want);
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "twice, next to each other, the finished one too");
+        assert!(view.report.calendar[39].plans.iter().all(|p| !p.locked));
+        type_keys(&mut view, "uu");
+        assert!(view.draft.changes.is_empty());
+
+        type_keys(&mut view, "jjjj");
+        assert_eq!(view.day / 7, 0, "wraps from the last week");
+        type_keys(&mut view, "kVkk");
+        assert_eq!(view.span(), (42, 62));
+        type_keys(&mut view, "\x1b");
+        view.go(21);
+        type_keys(&mut view, "Vjyjjjjjp");
+        assert_eq!(view.day / 7, 0);
+        assert_eq!(
+            view.draft.changes.len(),
+            3,
+            "both weeks fit from the first one on"
+        );
+        type_keys(&mut view, "ukp");
+        assert!(footer(&view).contains("Past the loaded weeks"));
+        assert!(view.draft.changes.is_empty(), "all or nothing");
+    }
+
+    #[test]
+    fn days_are_selected_across_weeks_and_moved_as_one_step() {
+        let mut view = drafting();
+        type_keys(&mut view, "p");
+        assert!(footer(&view).contains("Nothing yanked"));
+        // Friday to Saturday, with a finished workout among them.
+        type_keys(&mut view, "vl");
+        assert_eq!(view.span(), (32, 33));
+        type_keys(&mut view, "Hh");
+        assert_eq!(
+            view.span(),
+            (25, 32),
+            "runs across the week boundary, either way"
+        );
+        type_keys(&mut view, "Llmj");
+        assert!(
+            footer(&view).contains("Moving 2 workouts"),
+            "{}",
+            footer(&view)
+        );
+        type_keys(&mut view, "jL");
+        assert_eq!(
+            plans(&view)[1..],
+            [(41, "Easy 50m".into()), (42, "Sub-T 4x6m".into())]
+        );
+        type_keys(&mut view, "\x1b");
+        assert!(view.draft.changes.is_empty() && view.day == 33);
+
+        view.go(33);
+        type_keys(&mut view, "mh\n");
+        assert_eq!((view.day, view.pair), (32, 2), "the cursor goes along");
+        assert_eq!(view.draft.changes.len(), 1);
+        type_keys(&mut view, "u");
+        assert_eq!((view.day, view.draft.changes.len()), (33, 0));
+        type_keys(&mut view, "mHHHHH");
+        assert!(footer(&view).contains("Past the loaded weeks"));
+        type_keys(&mut view, "\n");
+        assert_eq!(view.day, 5);
+
+        view.go(32);
+        type_keys(&mut view, "m");
+        assert!(footer(&view).contains("locked · y still copies it"));
+        type_keys(&mut view, "ylljp");
+        assert!(plans(&view).contains(&(28, "Easy 50m".into())));
     }
 
     #[test]

@@ -137,7 +137,7 @@ one workout.
 | `y` | yank the workout or selection | yank the week or selection |
 | `d` | delete it, into the register | same |
 | `p` | paste from the cursor's day on; a yanked week lands on the cursor's week, weekday to weekday | paste into the week |
-| `m` | pick up the workout, `h j k l H L` to carry, `Enter` to drop, `Esc` to put back | |
+| `m` | pick up the workout or selection, `h j k l H L` to carry, `Enter` to drop, `Esc` to put back | same, for the week |
 | `<` / `>` | open the scale sheet at 90% / 110%; pressed again, 10% further | same, for the week |
 | `e` | step editor | |
 | `E` | this workout in `$EDITOR` | |
@@ -328,7 +328,7 @@ Intervals.icu plans.
 | 0 | Every workout visible and reachable | done |
 | 1 | Draft and delete | done |
 | 2 | Sending | done |
-| 3 | Select, yank, paste, move | not started |
+| 3 | Select, yank, paste, move | done |
 | 4 | Workout text and `E` | not started |
 | 5 | Step editor and new workouts | not started |
 | 6 | Palette, scale, progress, swap | not started |
