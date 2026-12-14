@@ -21,6 +21,19 @@ const CARD_HEIGHT: u16 = 13;
 /// Seven days plus the week summary.
 const SLOTS: usize = 8;
 
+/// The workout under the cursor: a day, and one of its `Day::pairs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pick {
+    pub day: usize,
+    pub pair: usize,
+}
+
+impl From<usize> for Pick {
+    fn from(day: usize) -> Self {
+        Self { day, pair: 0 }
+    }
+}
+
 const TINT_STYLE: Style = Style::new().bg(TINT);
 
 pub(crate) const DASHED: border::Set = border::Set {
@@ -237,9 +250,9 @@ pub fn height(report: &Report, width: u16, cards: bool) -> u16 {
     }
 }
 
-pub fn render(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>, cards: bool) {
-    let week = day
-        .map(|d| d / 7)
+pub fn render(report: &Report, area: Rect, buf: &mut Buffer, pick: Option<Pick>, cards: bool) {
+    let week = pick
+        .map(|p| p.day / 7)
         .or(report.current)
         .unwrap_or(0)
         .min(report.weeks.len() - 1);
@@ -260,9 +273,9 @@ pub fn render(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>,
     let inner = block.inner(area);
     block.render(area, buf);
     if cards {
-        grid(report, area, buf, week, day);
+        grid(report, area, buf, week, pick);
     } else {
-        rows(report, inner, buf, week, day);
+        rows(report, inner, buf, week, pick);
     }
 }
 
@@ -288,7 +301,7 @@ fn longest(report: &Report, week: usize) -> f64 {
         .fold(1.0, f64::max)
 }
 
-fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: Option<usize>) {
+fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Option<Pick>) {
     let x0 = inner.x + 1;
     let w = inner.width.saturating_sub(1);
     let kind = w >= 64;
@@ -348,23 +361,17 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
     let mut y = inner.y + 1;
     for i in 7 * week..7 * week + 7 {
         let day = &report.calendar[i];
-        let is_selected = selected == Some(i);
+        let pairs = day.pairs();
+        let picked = picked(pick, i, pairs.len());
         let is_today = report.today_index == Some(i);
-        let base = if is_selected {
+        let base = if picked.is_some() {
             Style::new().fg(ACCENT).bold()
         } else if is_today {
             Style::new().fg(ACTUAL).bold()
         } else {
             Style::new()
         };
-        let first_row = y;
-        let mark = if is_selected {
-            "▶"
-        } else if is_today {
-            "›"
-        } else {
-            " "
-        };
+        let mark = if is_today { "›" } else { " " };
         put(
             buf,
             x0 - 1,
@@ -372,12 +379,22 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
             8,
             Line::styled(format!("{mark}{}", weekday(report, i)), base),
         );
-        if day.is_rest() {
+        // The cursor covers one workout: its plan line, its run line, or both.
+        let highlight = |buf: &mut Buffer, from: u16, to: u16| {
+            buf[(x0 - 1, from)].set_symbol("▶").set_style(base);
+            buf.set_style(Rect::new(inner.x, from, inner.width, to - from), TINT_STYLE);
+        };
+        if pairs.is_empty() {
             put(buf, rail_x, y, 4, Line::styled("rest", EDGE));
             y += 1;
+            if picked.is_some() {
+                highlight(buf, y - 1, y);
+            }
         }
-        let bold = |style: Style| if is_selected { style.bold() } else { style };
-        for pair in day.pairs().into_iter().filter(|_| !day.is_rest()) {
+        for (k, &pair) in pairs.iter().enumerate() {
+            let first_row = y;
+            let is_picked = picked == Some(k);
+            let bold = |style: Style| if is_picked { style.bold() } else { style };
             let (status, status_color) = status(report, i, day, pair);
             let plan = pair.1.map(|p| (&day.plans[p].session, PLAN, "╎", "plan"));
             let run = pair.0.map(|r| (&day.runs[r].session, ACTUAL, "│", "run"));
@@ -418,7 +435,10 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
                 };
                 let text_w = detail_w.saturating_sub(status_w);
                 let details = if color == PLAN {
-                    Line::styled(session.name.clone(), style)
+                    let copies = copies(day, pair.1);
+                    let room = usize::from(text_w).saturating_sub(copies.chars().count());
+                    let name: String = session.name.chars().take(room).collect();
+                    Line::from(vec![Span::styled(name, style), Span::styled(copies, MUTED)])
                 } else {
                     let run = &day.runs[pair.0.unwrap_or_default()];
                     run_line(run, style, text_w)
@@ -436,12 +456,9 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
                 }
                 y += 1;
             }
-        }
-        if is_selected {
-            buf.set_style(
-                Rect::new(inner.x, first_row, inner.width, y - first_row),
-                TINT_STYLE,
-            );
+            if is_picked {
+                highlight(buf, first_row, y);
+            }
         }
     }
     let week_data = &report.weeks[week];
@@ -479,6 +496,20 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, selected: O
     put(buf, x0, inner.bottom() - 1, w, Line::from(summary));
 }
 
+/// The pair under the cursor on day `i`, if the cursor is on that day.
+fn picked(pick: Option<Pick>, i: usize, pairs: usize) -> Option<usize> {
+    pick.filter(|p| p.day == i)
+        .map(|p| p.pair.min(pairs.saturating_sub(1)))
+}
+
+/// " ×2" behind a planned workout that is on the day more than once.
+fn copies(day: &Day, plan: Option<usize>) -> String {
+    match plan.map_or(1, |p| day.copies(p)) {
+        0 | 1 => String::new(),
+        n => format!(" ×{n}"),
+    }
+}
+
 fn run_line(run: &Run, style: Style, width: u16) -> Line<'static> {
     let mut spans = Vec::new();
     if let Some(speed) = run.speed.filter(|&s| s > 0.0) {
@@ -490,7 +521,7 @@ fn run_line(run: &Run, style: Style, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, selected: Option<usize>) {
+fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, pick: Option<Pick>) {
     let cols = columns(area.width);
     let room = area.width.saturating_sub(4);
     let width = (room.saturating_sub(cols as u16 - 1) / cols as u16).max(1);
@@ -507,9 +538,9 @@ fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, selected: Op
             week_card(report, week, rect, buf);
         } else {
             let i = 7 * week + slot;
-            day_card(report, i, rect, buf, selected);
+            day_card(report, i, rect, buf, pick);
             // The selected day is tinted, with a bar in the gutter to its left.
-            if selected == Some(i) {
+            if pick.is_some_and(|p| p.day == i) {
                 buf.set_style(rect, TINT_STYLE);
                 for y in rect.y..rect.bottom() {
                     buf[(rect.x - 1, y)].set_symbol("┃").set_fg(ACCENT);
@@ -519,13 +550,16 @@ fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, selected: Op
     }
 }
 
-fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, selected: Option<usize>) {
+fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, pick: Option<Pick>) {
     let day = &report.calendar[i];
     let pairs = day.pairs();
-    let first = pairs.first().copied().unwrap_or((None, None));
-    let is_selected = selected == Some(i);
+    let picked = picked(pick, i, pairs.len());
+    let is_selected = picked.is_some();
+    // A card has room for one workout: the one under the cursor, or the day's first.
+    let shown = picked.unwrap_or(0);
+    let pair = pairs.get(shown).copied().unwrap_or((None, None));
     let is_today = report.today_index == Some(i);
-    let (status, status_color) = status(report, i, day, first);
+    let (status, status_color) = status(report, i, day, pair);
     let mark = if is_selected {
         "▶"
     } else if is_today {
@@ -540,14 +574,10 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, selected: O
     } else {
         Style::new().bold()
     };
-    let mut head = vec![Span::styled(format!("{mark}{}", weekday(report, i)), style)];
-    if pairs.len() > 1 {
-        head.push(Span::styled(format!(" +{}", pairs.len() - 1), MUTED));
-    }
     sides(
         buf,
         Rect { height: 1, ..area },
-        Line::from(head),
+        Line::styled(format!("{mark}{}", weekday(report, i)), style),
         Line::styled(status, Style::new().fg(status_color).bold()),
     );
     if day.is_rest() {
@@ -559,9 +589,9 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, selected: O
     }
     let run_area = Rect::new(area.x, area.y + 1, area.width, 7);
     let plan_area = Rect::new(area.x, area.y + 8, area.width, 5);
-    match first.0 {
+    match pair.0 {
         Some(r) => run_card(&day.runs[r], run_area, buf, is_selected),
-        None if first.1.is_some() && report.today_index.is_some_and(|t| i <= t) => {
+        None if pair.1.is_some() && report.today_index.is_some_and(|t| i <= t) => {
             let (hint, color) = if Some(i) == report.today_index {
                 ("not run yet", MUTED)
             } else {
@@ -574,9 +604,21 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, selected: O
         }
         None => {}
     }
-    if let Some(p) = first.1 {
-        let missed = first.0.is_none() && report.today_index.is_some_and(|t| i < t);
-        plan_card(&day.plans[p], plan_area, buf, missed);
+    if let Some(p) = pair.1 {
+        let missed = pair.0.is_none() && report.today_index.is_some_and(|t| i < t);
+        let copies = copies(day, pair.1);
+        plan_card(&day.plans[p], &copies, plan_area, buf, missed);
+    }
+    if pairs.len() > 1 {
+        let bottom = if pair.1.is_some() {
+            plan_area
+        } else {
+            run_area
+        };
+        let count = format!(" {}/{} ", shown + 1, pairs.len());
+        let width = count.chars().count() as u16;
+        let x = bottom.right().saturating_sub(width + 1).max(bottom.x);
+        buf.set_string(x, bottom.bottom() - 1, count, Style::new().fg(MUTED).bold());
     }
 }
 
@@ -640,7 +682,7 @@ fn run_card(run: &Run, area: Rect, buf: &mut Buffer, selected: bool) {
         .render(line(4), buf);
 }
 
-fn plan_card(plan: &Planned, area: Rect, buf: &mut Buffer, missed: bool) {
+fn plan_card(plan: &Planned, copies: &str, area: Rect, buf: &mut Buffer, missed: bool) {
     let block = card_block(&plan.session, PLAN, false)
         .border_set(DASHED)
         .border_style(if missed { HARD } else { PLAN });
@@ -652,14 +694,18 @@ fn plan_card(plan: &Planned, area: Rect, buf: &mut Buffer, missed: bool) {
         .session
         .load
         .map_or(String::new(), |l| format!(" L{l:.0}"));
-    let room = (inner.width as usize).saturating_sub(load.chars().count());
+    let room =
+        usize::from(inner.width).saturating_sub(load.chars().count() + copies.chars().count());
     sides(
         buf,
         name,
-        Line::styled(
-            plan.session.name.chars().take(room).collect::<String>(),
-            PLAN,
-        ),
+        Line::from(vec![
+            Span::styled(
+                plan.session.name.chars().take(room).collect::<String>(),
+                PLAN,
+            ),
+            Span::styled(copies.to_string(), MUTED),
+        ]),
         Line::styled(load, PLAN),
     );
 }
@@ -791,7 +837,7 @@ mod tests {
     fn draw(report: &Report, width: u16, cards: bool) -> String {
         let area = Rect::new(0, 0, width, height(report, width, cards));
         let mut buf = Buffer::empty(area);
-        render(report, area, &mut buf, Some(9), cards);
+        render(report, area, &mut buf, Some(9.into()), cards);
         text(&buf, false)
     }
 
@@ -895,7 +941,7 @@ mod tests {
         for cards in [false, true] {
             let area = Rect::new(0, 0, 85, height(&report, 85, cards));
             let mut buf = Buffer::empty(area);
-            render(&report, area, &mut buf, Some(9), cards);
+            render(&report, area, &mut buf, Some(9.into()), cards);
             let plain = text(&buf, false);
             let head = plain.lines().position(|l| l.contains("▶Wed 02")).unwrap() as u16;
             let tinted: Vec<u16> = (0..area.height)
@@ -906,6 +952,34 @@ mod tests {
             let line = plain.lines().nth(usize::from(head)).unwrap();
             let x = line.chars().position(|c| c == '▶').unwrap() as u16;
             assert_eq!(buf[(x, head)].fg, ACCENT, "cards: {cards}");
+        }
+    }
+
+    #[test]
+    fn every_workout_of_a_day_can_be_picked() {
+        let mut report = week();
+        let easy = &mut report.calendar[11].plans;
+        let copy = easy[0].clone();
+        easy.push(copy);
+        for (cards, pair) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let area = Rect::new(0, 0, 85, height(&report, 85, cards));
+            let mut buf = Buffer::empty(area);
+            let pick = Pick { day: 11, pair };
+            render(&report, area, &mut buf, Some(pick), cards);
+            let plain = text(&buf, false);
+            let rows: Vec<&str> = plain.lines().collect();
+            let day = rows.iter().position(|l| l.contains("Fri 04")).unwrap();
+            if cards {
+                assert!(plain.contains(&format!(" {}/2 ", pair + 1)), "{plain}");
+                assert!(plain.contains("Easy 45m ×2"), "{plain}");
+                continue;
+            }
+            assert!(rows[day].contains("Easy 45m ×2") && rows[day + 1].contains("Easy 45m ×2"));
+            let tinted: Vec<usize> = (0..rows.len())
+                .filter(|&y| buf[(2, y as u16)].bg == TINT)
+                .collect();
+            assert_eq!(tinted, [day + pair], "{plain}");
+            assert!(rows[day + pair].contains('▶'), "{plain}");
         }
     }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env,
     io::Write,
     process::{Command, Stdio},
@@ -183,6 +183,15 @@ impl Day {
             (0..runs.len().max(plans.len())).map(|k| (runs.get(k).copied(), plans.get(k).copied())),
         );
         pairs
+    }
+
+    /// How many planned workouts of the day are the same as this one, itself included.
+    pub fn copies(&self, plan: usize) -> usize {
+        let Session { name, secs, .. } = &self.plans[plan].session;
+        self.plans
+            .iter()
+            .filter(|p| p.session.name == *name && p.session.secs == *secs)
+            .count()
     }
 
     pub fn is_rest(&self) -> bool {
@@ -556,7 +565,6 @@ impl Report {
             (&a.start_date_local, a.paired_activity_id.is_none())
                 .cmp(&(&b.start_date_local, b.paired_activity_id.is_none()))
         });
-        let mut seen = HashSet::new();
         for event in &events {
             let day = event.day()?;
             let Some(i) = day_index(day) else { continue };
@@ -569,9 +577,7 @@ impl Report {
                     projected: true,
                 });
             }
-            if event.is_run()
-                && seen.insert((day, &event.name, event.moving_time.map(f64::to_bits)))
-            {
+            if event.is_run() {
                 let zones = event.workout_doc.as_ref().and_then(|p| p.zones.as_ref());
                 self.weeks[i / 7].plan.add(
                     event,
@@ -626,7 +632,7 @@ impl Report {
                 });
             }
         }
-        for (week, days) in self.weeks.iter_mut().zip(self.days.chunks_exact(7)) {
+        for (week, days) in self.weeks.iter_mut().zip(self.days.as_chunks::<7>().0) {
             week.form = days.iter().rev().find_map(|&day| day);
         }
         Ok(())
@@ -836,13 +842,14 @@ pub(crate) mod tests {
         assert_eq!(w.actual.km, 5.0);
         assert_eq!(w.actual.hours, 0.5);
         assert_eq!(w.actual.easy_share(), Some(75.0));
-        assert_eq!(w.plan.count, 1);
+        assert_eq!(w.plan.count, 2, "duplicates count, as on Intervals.icu");
         assert_eq!(w.plan.easy_share(), Some(75.0));
         assert_eq!(w.form.unwrap().form(), -12.0);
         assert!(w.form.unwrap().projected);
         assert!(!report.days[10].unwrap().projected);
         assert!(report.weeks[2].form.is_none());
-        assert_eq!(report.calendar[11].plans.len(), 1);
+        assert_eq!(report.calendar[11].plans.len(), 2);
+        assert_eq!(report.calendar[11].copies(0), 2);
         assert_eq!(report.calendar[9].runs[0].session.km, 5.0);
     }
 

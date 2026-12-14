@@ -13,6 +13,7 @@ use ratatui::{
 
 use crate::{
     data::{Report, Totals},
+    days::Pick,
     settings::Settings,
 };
 
@@ -456,7 +457,7 @@ pub fn render(report: &Report, width: u16, settings: &Settings) -> Buffer {
 pub fn dashboard(
     report: &Report,
     width: u16,
-    day: Option<usize>,
+    pick: Option<Pick>,
     settings: &Settings,
 ) -> (Buffer, [Rect; 6]) {
     let weeks = report.weeks.len() as u16;
@@ -464,8 +465,8 @@ pub fn dashboard(
     let left = weeks * row_height(width) + if width < 48 { 10 } else { 7 };
     let days = crate::days::height(report, if wide { TABLE } else { width }, settings.cards);
     let charts_width = if wide { width - TABLE - 2 } else { width };
-    let distance_height = volume_height(report, charts_width, true) + u16::from(day.is_some());
-    let time_height = volume_height(report, charts_width, false) + u16::from(day.is_some());
+    let distance_height = volume_height(report, charts_width, true) + u16::from(pick.is_some());
+    let time_height = volume_height(report, charts_width, false) + u16::from(pick.is_some());
     let right = distance_height + time_height + 14 + 17;
     let root = Rect::new(
         0,
@@ -515,7 +516,7 @@ pub fn dashboard(
     .areas(charts);
     let panels = [table, days, distance, time, fitness, form];
     for (i, &area) in panels.iter().enumerate() {
-        draw_panel(report, i, area, &mut buf, day, settings);
+        draw_panel(report, i, area, &mut buf, pick, settings);
     }
     (buf, panels)
 }
@@ -536,13 +537,14 @@ fn draw_panel(
     panel: usize,
     area: Rect,
     buf: &mut Buffer,
-    day: Option<usize>,
+    pick: Option<Pick>,
     settings: &Settings,
 ) {
     let graph = settings.graph;
+    let day = pick.map(|p| p.day);
     match panel {
         0 => overview(report, area, buf, day),
-        DAYS => crate::days::render(report, area, buf, day, settings.cards),
+        DAYS => crate::days::render(report, area, buf, pick, settings.cards),
         2 => volume(report, area, buf, "Distance · km", "km", |t| t.km, day),
         3 => volume(report, area, buf, "Moving time · h", "h", |t| t.hours, day),
         4 => crate::daily::render(report, area, buf, crate::daily::Metric::Load, day, graph),
@@ -575,7 +577,7 @@ pub fn zoom(
         },
     );
     let mut buf = Buffer::empty(area);
-    draw_panel(report, panel, area, &mut buf, Some(day), settings);
+    draw_panel(report, panel, area, &mut buf, Some(day.into()), settings);
     buf
 }
 
@@ -786,7 +788,7 @@ mod tests {
             projected: false,
         });
         for width in [32, 80, 140] {
-            let (buf, _) = dashboard(&report, width, Some(30), &Settings::default());
+            let (buf, _) = dashboard(&report, width, Some(30.into()), &Settings::default());
             let view = text(&buf, false);
             for value in [
                 "▶11-30",
@@ -815,7 +817,7 @@ mod tests {
     fn selected_week_stays_lit_and_bracketed_while_other_weeks_recede() {
         let report = sample();
         let dim = [ACTUAL_DIM, PLAN_DIM, FATIGUE_DIM, FORM_DIM];
-        let (buf, panels) = dashboard(&report, 140, Some(23), &Settings::default());
+        let (buf, panels) = dashboard(&report, 140, Some(23.into()), &Settings::default());
         let cells = |area: Rect| {
             let buf = &buf;
             (area.y..area.bottom())

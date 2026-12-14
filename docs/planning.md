@@ -177,8 +177,8 @@ workout stays visible at its place until sent, and the cursor can rest on it.
 
 - **Days, rows:** one line per workout, marker before the time. Duplicates (same day, name and
   length) show `×2` after the name in `MUTED`.
-- **Days, cards:** a day with several workouts draws the one under the cursor, with `1/2` in the
-  header instead of `+1`.
+- **Days, cards:** a day with several workouts draws the one under the cursor, with `1/2` on its
+  bottom border instead of `+1` in the header, which has no room beside a status.
 - **Overview and charts:** planned values follow the draft. A changed week carries `~`.
 - **Draft line:** while a draft exists, the footer's first line reads
   `DRAFT 7 changes · load 328 → 236 · Form Sun -10 → -4 · :w send · u undo`.
@@ -322,7 +322,7 @@ Intervals.icu plans.
 
 | # | Phase | Status |
 |---|---|---|
-| 0 | Every workout visible and reachable | not started |
+| 0 | Every workout visible and reachable | done |
 | 1 | Draft and delete | not started |
 | 2 | Sending | not started |
 | 3 | Select, yank, paste, move | not started |

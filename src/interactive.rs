@@ -14,6 +14,7 @@ use ratatui::{
 
 use crate::{
     data::{Report, Streams},
+    days::Pick,
     detail::{self, Cursor, Load},
     settings::Settings,
     ui::{self, ACCENT, DAYS, PANEL_NAMES},
@@ -40,6 +41,8 @@ enum Refresh {
 struct View {
     focus: usize,
     day: usize,
+    /// Which of the day's `pairs` the cursor is on.
+    pair: usize,
     dashboard_top: u16,
     height: u16,
     reveal: Option<Reveal>,
@@ -138,7 +141,7 @@ impl View {
             KeyCode::Enter if self.focus == DAYS && self.zoom.is_none() => {
                 self.detail = Some(Detail {
                     day: self.day,
-                    pair: 0,
+                    pair: self.pair,
                     cursor: Cursor::default(),
                     top: 0,
                     frame: detail::Frame::default(),
@@ -223,13 +226,19 @@ impl View {
             _ => {}
         }
         if close {
+            (self.day, self.pair) = (detail.day, detail.pair);
             self.detail = None;
             self.reveal = Some(Reveal::Panel);
         }
     }
 
-    /// hjkl move through what the focused panel lays out: weeks down the overview, days in the
-    /// Days panel, weeks across the bar charts and days (H/L weeks) across the line charts.
+    fn go(&mut self, day: usize) {
+        (self.day, self.pair) = (day, 0);
+    }
+
+    /// hjkl move through what the focused panel lays out: weeks down the overview, workouts in
+    /// the Days panel, weeks across the bar charts and days across the line charts. H/L change
+    /// week wherever h/l move by day.
     fn navigate(&mut self, c: char, report: &Report) {
         let weekly_chart = matches!(self.focus, 2 | 3);
         if self.zoom.is_some() {
@@ -249,9 +258,25 @@ impl View {
                 self.select_week(wrap(week, c == 'j', weeks), report);
                 self.reveal = Some(Reveal::Week);
             }
+            (DAYS, 'H' | 'L') => {
+                let days = report.days.len();
+                self.go((self.day + if c == 'L' { 7 } else { days - 7 }) % days);
+                self.reveal = Some(Reveal::Panel);
+            }
             (DAYS, _) => {
-                let cols = if self.settings.cards { self.columns } else { 1 };
-                self.day = week * 7 + crate::days::step(self.day % 7, c.to_ascii_lowercase(), cols);
+                // j/k pass through every workout of a day before leaving it.
+                let last = |day: usize| report.calendar[day].pairs().len().saturating_sub(1);
+                match c {
+                    'j' if self.pair < last(self.day) => self.pair += 1,
+                    'k' if self.pair > 0 => self.pair -= 1,
+                    _ => {
+                        let cols = if self.settings.cards { self.columns } else { 1 };
+                        self.go(week * 7 + crate::days::step(self.day % 7, c, cols));
+                        if c == 'k' {
+                            self.pair = last(self.day);
+                        }
+                    }
+                }
                 self.reveal = Some(Reveal::Panel);
             }
             (2 | 3, 'h' | 'l' | 'H' | 'L') => {
@@ -259,7 +284,7 @@ impl View {
                 self.select_week(wrap(week, forward, weeks), report);
             }
             (_, 'h' | 'l') if !weekly_chart && self.focus > DAYS => {
-                self.day = wrap(self.day, c == 'l', report.days.len());
+                self.go(wrap(self.day, c == 'l', report.days.len()));
             }
             (_, 'H' | 'L') if self.focus > DAYS => {
                 self.select_week(wrap(week, c == 'L', weeks), report);
@@ -282,7 +307,7 @@ impl View {
                 self.select_week(week, report);
             }
         } else {
-            self.day = step(self.day, report.days.len());
+            self.go(step(self.day, report.days.len()));
         }
         if let Some(zoom) = &mut self.zoom {
             let week = self.day / 7;
@@ -295,10 +320,8 @@ impl View {
 
     /// Lands on today in the current week, Monday in any other.
     fn select_week(&mut self, week: usize, report: &Report) {
-        self.day = report
-            .today_index
-            .filter(|today| today / 7 == week)
-            .unwrap_or(week * 7);
+        let today = report.today_index.filter(|today| today / 7 == week);
+        self.go(today.unwrap_or(week * 7));
     }
 
     /// Keeps the view on the same dates when a refreshed report starts `shift` days later,
@@ -310,9 +333,16 @@ impl View {
                 .ok()
                 .filter(|&d| d < days)
         };
-        self.day = moved(self.day).or(report.today_index).unwrap_or(0);
+        match moved(self.day) {
+            Some(day) => self.day = day,
+            None => self.go(report.today_index.unwrap_or(0)),
+        }
+        let pairs = report.calendar[self.day].pairs().len();
+        self.pair = self.pair.min(pairs.saturating_sub(1));
         self.detail = self.detail.take().and_then(|mut detail| {
             detail.day = moved(detail.day)?;
+            let pairs = report.calendar[detail.day].pairs().len();
+            detail.pair = detail.pair.min(pairs.saturating_sub(1));
             Some(detail)
         });
         if let Some(zoom) = &mut self.zoom {
@@ -335,6 +365,56 @@ impl View {
             .collect()
     }
 
+    /// Where the user is, and the keys that work there.
+    fn footer(&self, report: &Report) -> (String, String) {
+        let (label, help) = if let Some(open) = &self.detail {
+            let (run, plan) = detail::pair_of(report, open.day, open.pair);
+            let name = run
+                .map(|r| &r.session)
+                .or(plan.map(|p| &p.session))
+                .map_or("Rest", |s| s.name.as_str());
+            (
+                format!(" › {} · {name} ", report.date(open.day).format("%a %d %b")),
+                "h/l move · H/L jump · Space mark · j/k laps · Tab session · Esc clear · q back",
+            )
+        } else if let Some(zoom) = &self.zoom {
+            let end = report.weeks[zoom.start + zoom.len - 1].start + chrono::Days::new(6);
+            (
+                format!(
+                    " {}  {} to {} ",
+                    PANEL_NAMES[self.focus],
+                    report.weeks[zoom.start].start.format("%m-%d"),
+                    end.format("%m-%d")
+                ),
+                "h/l pan · H/L weeks · Tab/⇧Tab panels · Ctrl-D/U scroll · q/Esc back",
+            )
+        } else {
+            let keys = match self.focus {
+                0 => "j/k weeks · Enter days",
+                DAYS => "hjkl workouts · H/L weeks · Enter open",
+                2 | 3 => "h/l weeks · Enter zoom",
+                _ => "h/l days · H/L weeks · Enter zoom",
+            };
+            (format!(" › {} ", PANEL_NAMES[self.focus]), keys)
+        };
+        let dashboard = if self.detail.is_none() && self.zoom.is_none() {
+            " · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
+        } else {
+            ""
+        };
+        let refresh = match &self.refresh {
+            Refresh::Idle => "R refresh".to_string(),
+            Refresh::Requested | Refresh::Running => "R refreshing…".to_string(),
+            Refresh::Failed(err) => format!("R refresh failed: {err}"),
+        };
+        let help = format!(
+            " {help}{dashboard} · {refresh} · Ctrl-G graphs: {} · Ctrl-T theme: {}",
+            self.settings.graph.name(),
+            self.settings.theme.name()
+        );
+        (label, help)
+    }
+
     fn draw(
         &mut self,
         frame: &mut Frame<'_>,
@@ -347,20 +427,13 @@ impl View {
             frame.render_widget(Paragraph::new("Widen terminal · q quit"), area);
             return;
         }
-        let footer = if area.width < 76 {
-            3
-        } else if area.width < 104 {
-            2
-        } else {
-            1
-        };
+        let width = area.width.min(240);
+        let (label, help) = self.footer(report);
+        let footer = wrapped(&format!("{label}{help}"), width).min(4);
         let height = area.height - footer;
         self.height = height;
-        let width = area.width.min(240);
-        let (source, top, label, help): (Buffer, u16, String, &str) = if let Some(open) =
-            &mut self.detail
-        {
-            let (run, plan) = detail::pair_of(report, open.day, open.pair);
+        let (source, top): (Buffer, u16) = if let Some(open) = &mut self.detail {
+            let (run, _) = detail::pair_of(report, open.day, open.pair);
             let load = run.and_then(|r| streams.get(&r.session.id));
             let (source, info) = detail::render(
                 report,
@@ -376,25 +449,9 @@ impl View {
                 open.cursor.at = open.cursor.at.min(info.samples - 1);
             }
             open.top = open.top.min(source.area.height.saturating_sub(height));
-            let name = run
-                .map(|r| &r.session)
-                .or(plan.map(|p| &p.session))
-                .map_or("Rest", |s| s.name.as_str());
-            (
-                source,
-                open.top,
-                format!(" › {} · {name} ", report.date(open.day).format("%a %d %b")),
-                " h/l move · H/L jump · Space mark · j/k laps · Tab session · Esc clear · q back",
-            )
+            (source, open.top)
         } else if let Some(zoom) = &mut self.zoom {
             let window = report.window(zoom.start, zoom.len);
-            let end = window.weeks.last().unwrap().start + chrono::Days::new(6);
-            let label = format!(
-                " {}  {}–{} ",
-                PANEL_NAMES[self.focus],
-                window.weeks[0].start.format("%m-%d"),
-                end.format("%m-%d")
-            );
             let source = ui::zoom(
                 &window,
                 self.focus,
@@ -403,14 +460,13 @@ impl View {
                 &self.settings,
             );
             zoom.top = zoom.top.min(source.area.height.saturating_sub(height));
-            (
-                source,
-                zoom.top,
-                label,
-                " h/l pan · H/L weeks · Tab/⇧Tab panels · Ctrl-D/U scroll · q/Esc back",
-            )
+            (source, zoom.top)
         } else {
-            let (mut source, panels) = ui::dashboard(report, width, Some(self.day), &self.settings);
+            let pick = Pick {
+                day: self.day,
+                pair: self.pair,
+            };
+            let (mut source, panels) = ui::dashboard(report, width, Some(pick), &self.settings);
             self.columns = crate::days::columns(panels[DAYS].width);
             let panel = panels[self.focus];
             for x in panel.x..panel.right() {
@@ -444,26 +500,7 @@ impl View {
             self.dashboard_top = self
                 .dashboard_top
                 .min(source.area.height.saturating_sub(height));
-            let help = match self.focus {
-                0 => {
-                    " j/k weeks · Enter days · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
-                }
-                DAYS => {
-                    " hjkl days · Enter open day · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
-                }
-                2 | 3 => {
-                    " h/l weeks · Enter zoom · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
-                }
-                _ => {
-                    " h/l days · H/L weeks · Enter zoom · Tab/⇧Tab panels · Ctrl-O rows/cards · Ctrl-D/U scroll · q quit"
-                }
-            };
-            (
-                source,
-                self.dashboard_top,
-                format!(" › {} ", PANEL_NAMES[self.focus]),
-                help,
-            )
+            (source, self.dashboard_top)
         };
         self.reveal = None;
         for y in 0..height.min(source.area.height - top) {
@@ -471,24 +508,12 @@ impl View {
                 frame.buffer_mut()[(x, y)] = source[(x, y + top)].clone();
             }
         }
-        let label = Span::styled(label, Style::new().fg(ACCENT).bold());
-        let refresh = match &self.refresh {
-            Refresh::Idle => "R refresh".to_string(),
-            Refresh::Requested | Refresh::Running => "R refreshing…".to_string(),
-            Refresh::Failed(err) => format!("R refresh failed: {err}"),
-        };
-        let help = format!(
-            "{help} · {refresh} · Ctrl-G graphs: {} · Ctrl-T theme: {}",
-            self.settings.graph.name(),
-            self.settings.theme.name()
-        );
-        let lines = if footer > 1 {
-            vec![Line::from(label), Line::raw(help)]
-        } else {
-            vec![Line::from(vec![label, Span::raw(help)])]
-        };
+        let line = Line::from(vec![
+            Span::styled(label, Style::new().fg(ACCENT).bold()),
+            Span::raw(help),
+        ]);
         frame.render_widget(
-            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            Paragraph::new(line).wrap(ratatui::widgets::Wrap { trim: true }),
             Rect::new(0, height, width, footer),
         );
         self.settings.theme.apply(frame.buffer_mut());
@@ -500,6 +525,21 @@ impl View {
             }
         }
     }
+}
+
+/// Lines `text` takes once wrapped at spaces, as `Wrap` does it.
+fn wrapped(text: &str, width: u16) -> u16 {
+    let (mut lines, mut used) = (1, 0);
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if used > 0 && used + 1 + len > usize::from(width) {
+            lines += 1;
+            used = len;
+        } else {
+            used += len + usize::from(used > 0);
+        }
+    }
+    lines
 }
 
 pub fn run(mut report: Report, color: bool) -> io::Result<()> {
@@ -625,6 +665,76 @@ mod tests {
     }
 
     #[test]
+    fn days_cursor_visits_every_workout_and_changes_week() {
+        let mut report = report();
+        let plan = |name: &str| crate::data::Planned {
+            session: crate::data::Session {
+                name: name.into(),
+                ..Default::default()
+            },
+            steps: Vec::new(),
+            done: false,
+        };
+        report.calendar[29].plans = vec![plan("Easy 50m"), plan("Easy 50m")];
+        let mut view = View::new(&report, Settings::default());
+        (view.focus, view.day) = (DAYS, 28);
+        for cards in [false, true] {
+            (view.settings.cards, view.columns) = (cards, 1);
+            let mut seen = Vec::new();
+            for c in "jjjkkk".chars() {
+                view.press(char_key(c), &report);
+                seen.push((view.day, view.pair));
+            }
+            assert_eq!(
+                seen,
+                [(29, 0), (29, 1), (30, 0), (29, 1), (29, 0), (28, 0)],
+                "cards: {cards}"
+            );
+        }
+        for (keys, day) in [("lL", 36), ("H", 29), ("HHHHH", 57), ("L", 1)] {
+            for c in keys.chars() {
+                view.press(char_key(c), &report);
+            }
+            assert_eq!((view.day, view.pair), (day, 0), "{keys}");
+        }
+        view.day = 29;
+        view.press(char_key('j'), &report);
+        view.press(key(KeyCode::Enter), &report);
+        assert_eq!(
+            view.detail.as_ref().unwrap().pair,
+            1,
+            "opens the one picked"
+        );
+        view.press(key(KeyCode::Tab), &report);
+        view.press(char_key('q'), &report);
+        assert_eq!(
+            (view.day, view.pair),
+            (29, 0),
+            "back on the one last viewed"
+        );
+    }
+
+    #[test]
+    fn footer_shows_all_its_keys_at_any_width() {
+        let report = report();
+        for width in [40, 80, 120, 160, 200] {
+            for focus in 0..PANEL_NAMES.len() {
+                let mut view = View::new(&report, Settings::default());
+                view.focus = focus;
+                let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+                terminal
+                    .draw(|f| view.draw(f, &report, &HashMap::new(), false))
+                    .unwrap();
+                let plain = screen(&terminal);
+                assert!(
+                    width < 80 || plain.contains("classic"),
+                    "{width}, panel {focus}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn keys_move_spatially_and_wrap() {
         let report = report();
         let mut view = View::new(&report, Settings::default());
@@ -716,7 +826,7 @@ mod tests {
         let up = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         view.press(down, &report);
         draw(&mut view);
-        assert_eq!(view.dashboard_top, 12);
+        assert_eq!(view.dashboard_top, view.height / 2);
         assert_eq!((view.day, view.focus), (report.today_index.unwrap(), 0));
         view.press(up, &report);
         draw(&mut view);

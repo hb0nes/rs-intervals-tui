@@ -5,13 +5,14 @@ Weekly running dashboard: actual vs. planned load, distance, moving time, and ea
 Requires Rust, Bash, and curl on macOS or Linux. Supply your Intervals.icu API key through the `INTERVALS_API_KEY` environment variable, then run `./intervals-weeks.sh`. The default window is four weeks on either side of today; pass `2` for two on either side.
 
 - `Tab` / `Shift-Tab`: cycle panels.
-- `h` `j` `k` `l` move through what the focused panel lays out, wrapping at the edges: weeks down the overview, days in the Days panel (rows or the card grid), weeks across the bar charts, and days across the fitness and form charts (`H` / `L` for weeks). A new week opens on its Monday, or on today in the current week; the charts light that week and dim the rest.
+- `h` `j` `k` `l` move through what the focused panel lays out, wrapping at the edges: weeks down the overview, workouts in the Days panel (rows or the card grid), weeks across the bar charts, and days across the fitness and form charts. `j` / `k` visit every workout of a day before leaving it; `×2` marks a planned workout that is on the day twice, and a card shows `1/2` when the day has more workouts than it draws.
+- `H` / `L`: the same weekday a week earlier or later in the Days panel, or the week before or after in the fitness and form charts. Outside the Days panel a new week opens on its Monday, or on today in the current week; the charts light that week and dim the rest.
 - `Ctrl-O`: switch the Days panel between rows and cards.
 - `Ctrl-G`: draw line charts as braille dots, solid blocks or box-drawing lines.
 - `Ctrl-T`: cycle colour themes: classic (your terminal's palette), midnight, ember, forest, neon, and the pastels sorbet, lavender and mint.
 - `R`: refetch everything from Intervals.icu without leaving; the footer shows progress, and the selected day stays selected.
 - `Ctrl-D` / `Ctrl-U`: scroll half a page.
-- `Enter`: on the overview, jump to the week's days; on the Days panel, open the selected day; on a chart, zoom it. In a zoom, `h` / `l` inspects and pans.
+- `Enter`: on the overview, jump to the week's days; on the Days panel, open the selected workout; on a chart, zoom it. In a zoom, `h` / `l` inspects and pans.
 - `q`: go back, or quit from the dashboard.
 
 In a day:
