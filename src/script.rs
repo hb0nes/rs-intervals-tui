@@ -43,6 +43,8 @@ impl Piece {
 pub struct Block {
     /// Line, place in it and value of the repeat count.
     pub reps: Option<(usize, Range<usize>, u32)>,
+    /// From its first line, heading included, to its last.
+    pub lines: Range<usize>,
     pub steps: Vec<Piece>,
 }
 
@@ -81,7 +83,13 @@ impl Script {
             if line.trim().is_empty() {
                 self.blocks.push(std::mem::take(&mut block));
                 heading = None;
-            } else if is_step(line) {
+                continue;
+            }
+            if block.lines.is_empty() {
+                block.lines.start = i;
+            }
+            block.lines.end = i + 1;
+            if is_step(line) {
                 if let Ok(mut piece) = piece(i, line) {
                     if let Some(role) = heading.take() {
                         piece.raw.warmup |= role == Role::Warmup;
@@ -114,9 +122,67 @@ impl Script {
     }
 
     /// Replaces part of a line.
-    pub fn put(&mut self, line: usize, at: Range<usize>, text: &str) {
+    fn put(&mut self, line: usize, at: Range<usize>, text: &str) {
         self.lines[line].replace_range(at, text);
         self.read();
+    }
+
+    /// Sets a block's repeat count.
+    pub fn put_count(&mut self, block: usize, n: u32) {
+        if let Some((line, at, _)) = self.blocks[block].reps.clone() {
+            self.put(line, at, &n.to_string());
+        }
+    }
+
+    /// Sets a step's duration, in minutes alone where it was written that way.
+    pub fn put_size(&mut self, piece: &Piece, size: Size) {
+        let old = &self.lines[piece.line][piece.size_at.clone()];
+        let number = old.strip_suffix(['m', 'M']).unwrap_or_default();
+        let minutes = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        let text = match size {
+            Size::Secs(secs) if minutes && secs % 60 == 0 => format!("{}m", secs / 60),
+            _ => show_size(size),
+        };
+        self.put(piece.line, piece.size_at.clone(), &text);
+    }
+
+    /// Sets a step's pace, also where it had none.
+    pub fn put_pace(&mut self, piece: &Piece, text: &str) {
+        let line = &self.lines[piece.line];
+        let end = piece.size_at.end;
+        let (at, text) = match piece.pace_at.clone() {
+            None => (end..end, format!(" {text} Pace")),
+            Some(at) => {
+                let next = line[at.end..].split_whitespace().next();
+                let named = next.is_some_and(|word| word.eq_ignore_ascii_case("pace"));
+                let unit = if named { "" } else { " Pace" };
+                (at, format!("{text}{unit}"))
+            }
+        };
+        self.put(piece.line, at, &text);
+    }
+
+    pub fn insert(&mut self, at: usize, lines: &[&str]) {
+        let lines = lines.iter().map(|line| line.to_string());
+        self.lines.splice(at..at, lines);
+        self.read();
+    }
+
+    pub fn remove(&mut self, lines: Range<usize>) {
+        self.lines.drain(lines);
+        self.read();
+    }
+
+    /// Removes a block with its heading and the empty line that set it apart.
+    pub fn remove_block(&mut self, block: usize) {
+        let mut lines = self.blocks[block].lines.clone();
+        let empty = |i: usize| self.lines.get(i).is_some_and(|l| l.trim().is_empty());
+        if empty(lines.end) {
+            lines.end += 1;
+        } else if lines.start > 0 && empty(lines.start - 1) {
+            lines.start -= 1;
+        }
+        self.remove(lines);
     }
 
     pub fn text(&self) -> String {
@@ -303,7 +369,7 @@ pub fn show_size(size: Size) -> String {
 
 /// `72-76%`, `95%`, `z2`, `z2-z3`, `5:30/km`, `5:30-5:45/km`; what it is a target for comes
 /// after it.
-fn target(word: &str) -> Option<Target> {
+pub fn target(word: &str) -> Option<Target> {
     let word = word.to_ascii_lowercase();
     let build = |units: &str, body: &str, read: &dyn Fn(&str) -> Option<f64>| {
         let mut ends = body.splitn(2, '-').map(read);
@@ -340,8 +406,27 @@ fn target(word: &str) -> Option<Target> {
         .flatten()
 }
 
+pub fn show_target(target: &Target) -> String {
+    let (prefix, suffix) = match target.units.as_str() {
+        "secs/km" => ("", "/km"),
+        "secs/mi" => ("", "/mi"),
+        "pace_zone" => ("z", ""),
+        _ => ("", "%"),
+    };
+    let end = |n: f64| {
+        if target.units.starts_with("secs") {
+            format!("{}:{:02}", n as u32 / 60, n as u32 % 60)
+        } else {
+            format!("{prefix}{}", (n * 10.0).round() / 10.0)
+        }
+    };
+    let ends = [target.start.or(target.value), target.end];
+    let shown: Vec<String> = ends.into_iter().flatten().map(end).collect();
+    shown.join("-") + suffix
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::data::Zones;
 
@@ -522,10 +607,9 @@ mod tests {
         }
         let mut script = Script::parse(SUB_T);
         let work = script.blocks[1].steps[0].clone();
-        script.put(work.line, work.size_at, "10m");
-        let (line, at, n) = script.blocks[1].reps.clone().unwrap();
-        assert_eq!((n, script.blocks[1].count()), (2, 2));
-        script.put(line, at, "13");
+        script.put_size(&work, Size::Secs(600));
+        assert_eq!(script.blocks[1].count(), 2);
+        script.put_count(1, 13);
         assert_eq!(
             script.text(),
             SUB_T.replace("- 12m", "- 10m").replace("2x", "13x")

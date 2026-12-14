@@ -272,9 +272,11 @@ totals leave it out and say so with a trailing `+`, and the server's number repl
 
 ### Step editor, `e`
 
-`j`/`k` step, `h`/`l` field, `+`/`-` adjust, `i` type a value, `a` add a step, `d` delete one, `E` as
-text, `Enter` keep, `Esc` drop the edit. Adjusting moves reps by 1, work and easy steps by 1 minute,
-rests by 15 seconds and a pace range by 1%. Profile, time and load follow every key.
+`j`/`k` step, `h`/`l` field, `+`/`-` adjust, `i` type a value, `a` add a step, `r` repeat it with a
+rest, `d` delete one, `E` as text, `Enter` keep, `Esc` drop the edit. It opens on the repeat count.
+Adjusting moves reps by 1, work and easy steps by 1 minute (5 seconds below a minute), rests by 15
+seconds and a pace range by 1%. Profile, time and load follow every key, and so does the dashboard
+behind it. `a` on the warm-up or cool-down puts a steady step between the two.
 
 The name follows the steps when it contains their old size: `2x12m` in "Sub-T 2x12m", `45m` in
 "Easy 45m". A name that doesn't match its steps is left alone. `n` edits it directly.
@@ -341,7 +343,7 @@ Intervals.icu plans.
 | 2 | Sending | done |
 | 3 | Select, yank, paste, move | done |
 | 4 | Workout text and `E` | done |
-| 5 | Step editor and new workouts | not started |
+| 5 | Step editor and new workouts | done |
 | 6 | Palette, scale, progress, swap | not started |
 | 7 | Library | not started |
 

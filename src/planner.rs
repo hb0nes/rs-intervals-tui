@@ -18,6 +18,7 @@ use crate::{
     interactive::{Refresh, Reveal, View},
     journal::{self, Entry},
     sheet::{self, Conflicts, Row},
+    steps::{Editor, Pressed, STEADY},
     ui::{DAYS, HARD, MUTED, ORANGE, signed},
     workout::{PlanEvent, PlanKey},
 };
@@ -34,6 +35,7 @@ pub enum Mode {
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
     Carry(Carry),
+    Steps(Box<Editor>),
     /// Text from the editor that can't be read, and why.
     Broken(Box<Writing>, String),
 }
@@ -42,6 +44,15 @@ pub enum Mode {
 pub struct Writing {
     event: PlanEvent,
     pub text: String,
+    /// The step editor to come back to.
+    steps: Option<Box<Editor>>,
+}
+
+impl Writing {
+    fn new(event: PlanEvent, steps: Option<Box<Editor>>) -> Self {
+        let text = event.to_file();
+        Self { event, text, steps }
+    }
 }
 
 /// Workouts picked up with `m`, drawn where they would land.
@@ -119,7 +130,7 @@ pub fn letter(code: KeyCode) -> KeyCode {
 }
 
 /// Types a key into a text field.
-fn type_into(input: &mut Input, key: KeyEvent) {
+pub fn type_into(input: &mut Input, key: KeyEvent) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let request = match key.code {
         KeyCode::Char('w') if control => InputRequest::DeletePrevWord,
@@ -188,10 +199,18 @@ impl View {
             'm' => self.pick_up(),
             'E' if self.focus == DAYS => {
                 if let Some(event) = self.single() {
-                    let text = event.to_file();
-                    self.writing = Some(Writing { event, text });
+                    self.writing = Some(Writing::new(event, None));
                 }
             }
+            'e' if self.focus == DAYS => {
+                if let Some(event) = self.single() {
+                    match Editor::new(event, self.at(), false) {
+                        Some(editor) => self.mode = Mode::Steps(Box::new(editor)),
+                        None => self.notice = Some("No steps here · E edits the text".into()),
+                    }
+                }
+            }
+            'o' if self.focus == DAYS => self.start_new(),
             '.' => match self.last {
                 Some(Repeat::Delete) => self.delete(),
                 Some(Repeat::Paste) => self.paste(),
@@ -252,12 +271,75 @@ impl View {
                         self.writing = Some(*writing);
                     }
                 }
-                KeyCode::Esc => self.mode = Mode::Normal,
-                _ if stop => self.mode = Mode::Normal,
+                _ if key.code == KeyCode::Esc || stop => {
+                    if let Mode::Broken(writing, _) = std::mem::take(&mut self.mode)
+                        && let Some(steps) = writing.steps
+                    {
+                        self.mode = Mode::Steps(steps);
+                    }
+                }
                 _ => {}
+            },
+            Mode::Steps(editor) => match editor.press(key, &self.base.zones) {
+                Pressed::Stay => {
+                    let event = editor.event.clone();
+                    self.preview(vec![(event.key, Some(event))]);
+                }
+                Pressed::Keep => {
+                    if let Mode::Steps(editor) = std::mem::take(&mut self.mode) {
+                        self.keep(editor.event);
+                    }
+                }
+                Pressed::Drop => {
+                    let from = editor.from;
+                    self.mode = Mode::Normal;
+                    self.redraft();
+                    self.return_to(from);
+                }
+                Pressed::Text => {
+                    if let Mode::Steps(editor) = std::mem::take(&mut self.mode) {
+                        let event = editor.event.clone();
+                        self.writing = Some(Writing::new(event, Some(editor)));
+                    }
+                }
             },
         }
         true
+    }
+
+    /// Opens the step editor on a workout of one easy step, on the cursor's day.
+    fn start_new(&mut self) {
+        self.selection = None;
+        let from = self.at();
+        let event = PlanEvent {
+            key: PlanKey::New(Uuid::new_v4()),
+            start: from.date.into(),
+            sport: "Run".into(),
+            name: "Easy 30m".into(),
+            ..PlanEvent::default()
+        }
+        .with_text(STEADY.into(), &self.base.zones);
+        self.preview(vec![(event.key, Some(event.clone()))]);
+        if let Some(editor) = Editor::new(event, from, true) {
+            self.mode = Mode::Steps(Box::new(editor));
+        }
+    }
+
+    /// Shows the dashboard as edits would leave it, with the cursor on the first of them.
+    fn preview(&mut self, edits: Vec<Edit>) {
+        let first = edits[0].0;
+        let mut draft = self.draft.clone();
+        draft.apply(self.at(), &self.base.events, edits);
+        self.report = self.base.drafted(&draft.changes);
+        self.seek(first);
+    }
+
+    /// Takes an edited workout into the draft.
+    fn keep(&mut self, event: PlanEvent) {
+        let key = event.key;
+        self.edit(vec![(key, Some(event))]);
+        self.redraft();
+        self.seek(key);
     }
 
     /// The workout under the cursor, if it can be changed.
@@ -270,27 +352,33 @@ impl View {
 
     /// Takes in what came out of the editor: no text means nothing was changed.
     pub fn written(&mut self, writing: Writing, result: Result<Option<String>, String>) {
+        let Writing { event, steps, .. } = writing;
         let text = match result {
             Ok(Some(text)) => text,
-            Ok(None) => return,
-            Err(err) => {
-                self.notice = Some(format!("Couldn't edit the workout: {err}"));
+            other => {
+                let failed = |err| format!("Couldn't edit the workout: {err}");
+                self.notice = other.err().map(failed);
+                self.mode = steps.map_or(Mode::Normal, Mode::Steps);
                 return;
             }
         };
-        let event = writing.event;
         let problem = match event.read_file(&text, &self.base.zones) {
             Ok(event) if self.report.day_index(event.day()).is_some() => {
-                let key = event.key;
-                if self.edit(vec![(key, Some(event))]) {
-                    self.seek(key);
-                }
+                let Some(steps) = steps else {
+                    return self.keep(event);
+                };
+                // Without steps there is no table to go back to.
+                let Some(editor) = steps.resume(event.clone()) else {
+                    return self.keep(event);
+                };
+                self.mode = Mode::Steps(Box::new(editor));
+                self.preview(vec![(event.key, Some(event))]);
                 return;
             }
             Ok(_) => PAST.into(),
             Err(problem) => problem,
         };
-        self.mode = Mode::Broken(Box::new(Writing { event, text }), problem);
+        self.mode = Mode::Broken(Box::new(Writing { event, text, steps }), problem);
     }
 
     /// Days a movement key stands for in the panel the cursor is in.
@@ -473,14 +561,10 @@ impl View {
             self.notice = Some(PAST.into());
             return;
         }
-        let first = edits[0].0;
-        let mut preview = self.draft.clone();
-        preview.apply(carry.from, &self.base.events, edits);
-        self.report = self.base.drafted(&preview.changes);
         if let Mode::Carry(carry) = &mut self.mode {
             carry.days = days;
         }
-        self.seek(first);
+        self.preview(edits);
     }
 
     fn drop_carried(&mut self) {
@@ -802,6 +886,10 @@ impl View {
                 }));
                 lines.push(Line::from(spans));
             }
+            Mode::Steps(editor) => lines.push(Line::from(match &self.notice {
+                Some(notice) => vec![bold(format!(" {notice}"))],
+                None => editor.footer(),
+            })),
             Mode::Broken(_, problem) => lines.push(Line::from(vec![
                 bold(format!(" {problem} ")),
                 Span::raw(" Enter edit again · Esc drop the edit"),
@@ -862,6 +950,7 @@ impl View {
     pub fn draw_mode(&self, buf: &mut Buffer, area: Rect) {
         match &self.mode {
             Mode::Review(review) => self.draw_review(review, buf, area),
+            Mode::Steps(editor) => editor.draw(&self.base.zones, buf, area),
             Mode::Reverts(entries, at) => {
                 let rows: Vec<Row> = entries
                     .iter()

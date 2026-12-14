@@ -41,6 +41,28 @@ impl Row {
     }
 }
 
+/// Clears a place in the middle of `area`, draws a border around it and returns the inside.
+pub fn frame(buf: &mut Buffer, area: Rect, (title, keys): (&str, &str), height: u16) -> Rect {
+    let width = area.width.saturating_sub(2).min(78);
+    let height = height.min(area.height);
+    let frame = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let accent = Style::new().fg(ACCENT).bold();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(accent)
+        .title(Line::styled(format!(" {title} "), accent))
+        .title_bottom(Line::styled(format!(" {keys} "), MUTED));
+    Clear.render(frame, buf);
+    let inner = block.inner(frame);
+    block.render(frame, buf);
+    inner
+}
+
 /// Draws a sheet in the middle of `area`, as tall as its rows allow, scrolled so that row `at`
 /// shows. That row is lit when `cursor` is set.
 pub fn draw(
@@ -51,29 +73,14 @@ pub fn draw(
     at: usize,
     cursor: bool,
 ) {
-    let width = area.width.saturating_sub(2).min(78);
-    let height = (rows.len() as u16 + 2).min(area.height);
-    let frame = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
-    let visible = usize::from(height.saturating_sub(2));
+    let inner = frame(buf, area, (title, keys), rows.len() as u16 + 2);
+    let visible = usize::from(inner.height);
     let top = (at + 1).saturating_sub(visible);
-    let accent = Style::new().fg(ACCENT).bold();
-    let mut block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(accent)
-        .title(Line::styled(format!(" {title} "), accent))
-        .title_bottom(Line::styled(format!(" {keys} "), MUTED));
     if rows.len() > visible {
-        let place = format!(" {}/{} ", at + 1, rows.len());
-        block = block.title(Line::styled(place, MUTED).right_aligned());
+        let place = Line::styled(format!(" {}/{} ", at + 1, rows.len()), MUTED);
+        let edge = Rect::new(inner.x, inner.y - 1, inner.width, 1);
+        Paragraph::new(place.right_aligned()).render(edge, buf);
     }
-    Clear.render(frame, buf);
-    let inner = block.inner(frame);
-    block.render(frame, buf);
     for (i, row) in rows.iter().enumerate().skip(top).take(visible) {
         let line = Rect::new(inner.x, inner.y + (i - top) as u16, inner.width, 1);
         let right = row.right.width() as u16;

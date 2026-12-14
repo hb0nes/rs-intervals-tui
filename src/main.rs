@@ -9,10 +9,10 @@ mod graph;
 mod interactive;
 mod journal;
 mod planner;
-#[allow(dead_code)] // The step editor uses the rest.
 mod script;
 mod settings;
 mod sheet;
+mod steps;
 mod theme;
 mod ui;
 mod workout;

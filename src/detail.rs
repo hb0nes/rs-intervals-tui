@@ -716,37 +716,39 @@ fn workout(plan: &Planned, zones: &Zones, area: Rect, buf: &mut Buffer) {
             inner.width.saturating_sub(indent + 1),
             1,
         );
-        if step.reps.is_some() {
-            Paragraph::new(Line::styled(
-                step.label.clone(),
-                Style::new().fg(PLAN).bold(),
-            ))
-            .render(row, buf);
-            continue;
-        }
-        let (percent, paces) = target(step, zones);
-        let amount = step.meters.map_or_else(
-            || clock_long(step.secs),
-            |m| format!("{:.1} km", m / 1_000.0),
-        );
-        let zone = step.zone.unwrap_or(0);
-        let label_width = 14u16.saturating_sub(indent) as usize;
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!("{:<label_width$}", step.label), Style::new().bold()),
-            Span::raw(format!("{amount:>7}  ")),
-            Span::styled(format!("{percent:>7}  "), MUTED),
-            Span::styled(format!("{paces:<15}"), PLAN),
-            Span::styled(
-                if zone == 0 {
-                    String::new()
-                } else {
-                    format!("Z{zone}")
-                },
-                Style::new().fg(zone_color(zone)).bold(),
-            ),
-        ]))
-        .render(row, buf);
+        Paragraph::new(step_line(step, zones)).render(row, buf);
     }
+}
+
+/// A step as label, duration, percent of threshold, pace and zone; a repeat as its label only.
+pub fn step_line(step: &Step, zones: &Zones) -> Line<'static> {
+    if step.reps.is_some() {
+        return Line::from(Span::styled(
+            step.label.clone(),
+            Style::new().fg(PLAN).bold(),
+        ));
+    }
+    let (percent, paces) = target(step, zones);
+    let amount = step.meters.map_or_else(
+        || clock_long(step.secs),
+        |m| format!("{:.1} km", m / 1_000.0),
+    );
+    let zone = step.zone.unwrap_or(0);
+    let width = 13 - 2 * usize::from(step.depth.min(6));
+    Line::from(vec![
+        Span::styled(format!("{:<width$}", step.label), Style::new().bold()),
+        Span::raw(format!("{amount:>7}  ")),
+        Span::styled(format!("{percent:>7}  "), MUTED),
+        Span::styled(format!("{paces:<15}"), PLAN),
+        Span::styled(
+            if zone == 0 {
+                String::new()
+            } else {
+                format!("Z{zone}")
+            },
+            Style::new().fg(zone_color(zone)).bold(),
+        ),
+    ])
 }
 
 #[cfg(test)]

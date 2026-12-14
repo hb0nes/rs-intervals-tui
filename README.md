@@ -10,6 +10,8 @@ Requires Rust and Bash on macOS or Linux. Supply your Intervals.icu API key thro
 - `y` / `p`: yank the planned workout under the cursor, or the week on the overview, and paste it from the cursor's day on. A yanked week lands weekday to weekday. Pasting adds next to what is there and never replaces. Finished workouts can be yanked too; the copy is a new plan.
 - `v` / `V`: select days or weeks, then `y`, `d` or `m`. `H` / `L` extend by a week; `Esc` drops the selection.
 - `m`: pick up the workout or selection, carry it with `h` `j` `k` `l` `H` `L`, `Enter` to drop it, `Esc` to put it back.
+- `e`: edit the planned workout's steps. `j` / `k` pick a step and `h` / `l` its duration or pace; `+` / `-` adjust it, `i` types a value, `a` adds a step, `r` turns one into a repeat, `d` deletes one and `n` renames. `Enter` keeps the result, `Esc` drops it. A name such as `Sub-T 8x3m` follows the steps.
+- `o`: plan a new workout on the cursor's day, starting from an easy half hour in the same editor.
 - `E`: edit the planned workout as text in `$VISUAL`, `$EDITOR` or `vi`: its name, its date and its steps in Intervals.icu's notation. Load, time and easy/hard follow before anything is sent. A line that can't be read is named, and `Enter` reopens the editor with what you typed. `L?` marks a workout whose load can't be computed because it has power or heart rate targets.
 - `.`: repeat the last delete or paste.
 - `d`: delete the planned workout under the cursor, or on the overview the whole week's. Nothing leaves the terminal: edits collect in a draft, its line under the page shows what they do to the week's load and Form, and changed workouts carry `+` new, `~` changed, `↷` moved or `-` deleted. A workout you have already run is locked.

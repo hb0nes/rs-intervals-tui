@@ -474,7 +474,7 @@ impl View {
             let keys = match self.focus {
                 0 => "j/k weeks · Enter days · y yank · d delete · p paste · V select",
                 DAYS => {
-                    "hjkl workouts · H/L weeks · Enter open · E as text · y yank · d delete · p paste · m move · v/V select"
+                    "hjkl workouts · H/L weeks · Enter open · o new · e edit · E as text · y yank · d delete · p paste · m move · v/V select"
                 }
                 2 | 3 => "h/l weeks · Enter zoom",
                 _ => "h/l days · H/L weeks · Enter zoom",
@@ -1135,6 +1135,45 @@ mod tests {
         assert!(footer(&view).contains("locked · y still copies it"));
         type_keys(&mut view, "ylljp");
         assert!(plans(&view).contains(&(28, "Easy 50m".into())));
+    }
+
+    #[test]
+    fn a_new_workout_is_built_in_the_step_editor_and_previewed_behind_it() {
+        let mut view = drafting();
+        view.go(35);
+        type_keys(&mut view, "o");
+        assert_eq!(plans(&view).last().unwrap(), &(35, "Easy 30m".into()));
+        assert!(view.draft.changes.is_empty(), "only a preview so far");
+        type_keys(&mut view, "\x1b");
+        assert_eq!(plans(&view).len(), 3);
+        type_keys(&mut view, "o+++++");
+        assert_eq!(view.report.weeks[5].plan.hours, 35.0 / 60.0);
+        type_keys(&mut view, "E");
+        let writing = view.writing.take().unwrap();
+        let text = writing.text.replace("35m 70", "35mm 70");
+        view.written(writing, Ok(Some(text)));
+        assert!(footer(&view).contains("isn't a duration"));
+        type_keys(&mut view, "\x1bE");
+        let writing = view.writing.take().unwrap();
+        assert!(writing.text.contains("- 35m"), "Esc goes back to the steps");
+        let text = writing.text.replace("35m", "40m");
+        view.written(writing, Ok(Some(text)));
+        type_keys(&mut view, "\n");
+        let plan = &view.report.calendar[35].plans[0];
+        assert_eq!(plan.session.name, "Easy 40m");
+        assert_eq!(plan.session.secs, 2_400.0);
+        assert_eq!(plan.mark, crate::draft::Mark::New);
+        assert_eq!(view.draft.changes.len(), 1);
+
+        type_keys(&mut view, "e+++++");
+        assert_eq!(view.report.calendar[35].plans[0].session.secs, 2_700.0);
+        type_keys(&mut view, "\x1b");
+        assert_eq!(view.report.calendar[35].plans[0].session.secs, 2_400.0);
+        type_keys(&mut view, "u");
+        assert!(view.draft.changes.is_empty());
+        view.go(33);
+        type_keys(&mut view, "e");
+        assert!(footer(&view).contains("No steps here"));
     }
 
     #[test]
