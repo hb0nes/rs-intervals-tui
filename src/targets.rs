@@ -87,37 +87,83 @@ pub fn windows(steps: &[Step], zones: &Zones, s: &Streams) -> Vec<Window> {
     }
     result
 }
-// Only use laps when the entire ordered set agrees with the prescribed durations.
+// Match in order, leaving gaps on either side. A skipped rep must not
+// transfer its target to the next lap.
 pub fn align(windows: &mut Vec<Window>, laps: &[Lap], s: &Streams) {
     let work: Vec<_> = windows.iter().filter(|w| w.work).collect();
+    let mut end = 0;
     let found: Vec<_> = laps
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.work && l.zone.is_some_and(|z| z >= 3))
+        .filter_map(|(i, l)| {
+            if !l.work
+                || l.zone.unwrap_or(0) < 3
+                || l.start < end
+                || l.start >= l.end
+                || l.end >= s.len()
+            {
+                return None;
+            }
+            end = l.end;
+            Some((
+                i + 1,
+                s.time[l.start] - s.time[0],
+                s.time[l.end] - s.time[0],
+            ))
+        })
         .collect();
-    if work.is_empty() || found.len() != work.len() {
+    let (mut i, mut j) = (work.len(), found.len());
+    if i == 0 || j == 0 || i.saturating_mul(j) > 1_000_000 {
         return;
     }
-    let mut end = 0;
-    for (w, (_, l)) in work.iter().zip(&found) {
-        if l.start < end || l.start >= l.end || l.end >= s.len() {
-            return;
+    let width = j + 1;
+    let mut actions = vec![0u8; (i + 1) * width];
+    let mut scores = vec![0.; width];
+    for (r, w) in work.iter().enumerate() {
+        let duration = w.end - w.start;
+        let mut diagonal = 0.;
+        for (c, &(_, start, end)) in found.iter().enumerate() {
+            let above = scores[c + 1];
+            let left = scores[c];
+            let mut best = if above >= left { (above, 0) } else { (left, 1) };
+            let ratio = (end - start) / duration;
+            let drift = (start - w.start).abs() / duration;
+            if (0.75..=1.25).contains(&ratio) && drift <= 0.75 {
+                let score = diagonal + 2. - drift - (ratio - 1.).abs();
+                if score > best.0 {
+                    best = (score, 2);
+                }
+            }
+            diagonal = above;
+            scores[c + 1] = best.0;
+            actions[(r + 1) * width + c + 1] = best.1;
         }
-        let ratio = (s.time[l.end] - s.time[l.start]) / (w.end - w.start);
-        if !(0.75..=1.25).contains(&ratio) {
-            return;
-        }
-        end = l.end;
+    }
+    if scores[j] == 0. {
+        return;
     }
     windows.retain(|w| w.work);
-    for (w, (i, l)) in windows.iter_mut().zip(found) {
-        w.start = s.time[l.start] - s.time[0];
-        w.end = s.time[l.end] - s.time[0];
-        w.lap = Some(i + 1);
+    while i > 0 && j > 0 {
+        match actions[i * width + j] {
+            0 => i -= 1,
+            1 => j -= 1,
+            _ => {
+                i -= 1;
+                j -= 1;
+                let (lap, start, end) = found[j];
+                let w = &mut windows[i];
+                w.start = start;
+                w.end = end;
+                w.lap = Some(lap);
+            }
+        }
+    }
+    for w in windows.iter_mut().filter(|w| w.lap.is_none()) {
+        w.end = w.start;
     }
 }
 pub fn matched(windows: &[Window]) -> bool {
-    windows.first().is_some_and(|w| w.lap.is_some())
+    windows.iter().any(|w| w.lap.is_some())
 }
 
 pub fn include_targets(
@@ -128,7 +174,7 @@ pub fn include_targets(
 ) -> [f64; 2] {
     for w in windows
         .iter()
-        .filter(|w| w.start < offset + span && w.end > offset)
+        .filter(|w| w.start < w.end && w.start < offset + span && w.end > offset)
     {
         bounds[0] = bounds[0].min(1000. / w.slow - 0.05).max(0.3);
         bounds[1] = bounds[1].max(1000. / w.fast + 0.05);
@@ -172,7 +218,8 @@ pub fn height(windows: &[Window]) -> u16 {
     if n == 0 { 0 } else { n as u16 + 3 }
 }
 pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
-    let block = panel(if matched(windows) {
+    let aligned = matched(windows);
+    let block = panel(if aligned {
         "Reps · matched work laps"
     } else {
         "Reps · scheduled windows from run start"
@@ -186,6 +233,13 @@ pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
     for (n, w) in windows.iter().filter(|w| w.work).enumerate() {
         let range = format!("{}-{}", pace(w.fast), pace(w.slow));
         let label = format!(" {:<3}  {:<9} {:<13} ", n + 1, clock_long(w.start), range);
+        if aligned && w.lap.is_none() {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:<3}  {:<9} {:<13} ", n + 1, "?", range), PLAN),
+                Span::styled("no matching lap", MUTED),
+            ]));
+            continue;
+        }
         let a = index(s, w.start);
         let b = index(s, w.end);
         if b >= s.len() || b <= a {
@@ -229,7 +283,7 @@ pub fn compare(buf: &mut Buffer, area: Rect, windows: &[Window], s: &Streams) {
 mod tests {
     use super::*;
     #[test]
-    fn shifted_reps_follow_complete_lap_sets_only() {
+    fn shifted_reps_keep_their_lap_numbers() {
         let report = crate::detail::tests::report();
         let s = crate::detail::tests::streams();
         let day = &report.calendar[3];
@@ -237,11 +291,38 @@ mod tests {
         let mut laps = day.runs[0].laps.clone();
         laps[1].start += 60;
         align(&mut w, &laps[..6], &s);
-        assert!(!matched(&w));
+        assert_eq!(
+            w.iter().map(|w| w.lap).collect::<Vec<_>>(),
+            [Some(2), Some(4), Some(6), None]
+        );
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
         align(&mut w, &laps, &s);
         assert!(matched(&w));
         assert_eq!(w[0].start, 720.);
         assert_eq!(w[0].lap, Some(2));
+    }
+    #[test]
+    fn missing_middle_and_extra_laps_do_not_shift_later_targets() {
+        let report = crate::detail::tests::report();
+        let s = crate::detail::tests::streams();
+        let day = &report.calendar[3];
+        let mut laps = day.runs[0].laps.clone();
+        laps[0].zone = Some(3);
+        laps[0].end = 300;
+        laps[3].work = false;
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps, &s);
+        assert_eq!(
+            w.iter().map(|w| w.lap).collect::<Vec<_>>(),
+            [Some(2), None, Some(6), Some(8)]
+        );
+        let area = Rect::new(0, 0, 80, 7);
+        let mut buf = Buffer::empty(area);
+        compare(&mut buf, area, &w, &s);
+        assert!(crate::ui::text(&buf, false).contains("no matching lap"));
+        let mut w = windows(&day.plans[0].steps, &report.zones, &s);
+        align(&mut w, &laps[..1], &s);
+        assert!(!matched(&w));
     }
     #[test]
     fn scheduled_steps_expand_without_using_detected_laps() {

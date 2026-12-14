@@ -99,6 +99,7 @@ struct Detail {
     pair: usize,
     cursor: Cursor,
     top: u16,
+    reps: bool,
     frame: detail::Frame,
 }
 
@@ -161,7 +162,10 @@ impl View {
                 KeyCode::Char('r') if self.on_dashboard() => self.travel(false),
                 KeyCode::Char('d' | 'u') => {
                     let top = match (&mut self.detail, &mut self.zoom) {
-                        (Some(detail), _) => &mut detail.top,
+                        (Some(detail), _) => {
+                            detail.reps = false;
+                            &mut detail.top
+                        }
                         (None, Some(zoom)) => &mut zoom.top,
                         (None, None) => &mut self.dashboard_top,
                     };
@@ -220,6 +224,7 @@ impl View {
                     pair: self.pair,
                     cursor: Cursor::default(),
                     top: 0,
+                    reps: false,
                     frame: detail::Frame::default(),
                 });
             }
@@ -260,7 +265,8 @@ impl View {
             KeyCode::Char('t') => cursor.hide_targets = !cursor.hide_targets,
             KeyCode::Char('i') => {
                 if let Some(y) = detail.frame.comparison {
-                    detail.top = if detail.top > 0 { 0 } else { y }
+                    detail.reps = !detail.reps;
+                    detail.top = if detail.reps { y } else { 0 }
                 }
             }
             KeyCode::Char('z') => {
@@ -270,11 +276,13 @@ impl View {
                 {
                     cursor.zoom = Some((a, b.min(end)));
                     cursor.at = cursor.at.clamp(a, b.min(end));
+                    detail.reps = false;
                     detail.top = 0;
                 }
             }
             KeyCode::Esc if cursor.zoom.is_some() => {
                 cursor.zoom = None;
+                detail.reps = false;
                 detail.top = 0;
             }
             KeyCode::Esc if cursor.span().is_none() => close = true,
@@ -326,6 +334,7 @@ impl View {
                     key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
                 detail.pair = (detail.pair + if forward { 1 } else { count - 1 }) % count;
                 detail.cursor = Cursor::default();
+                detail.reps = false;
                 detail.top = 0;
             }
             _ => {}
@@ -595,6 +604,9 @@ impl View {
                 self.settings.graph,
                 (width, height),
             );
+            if open.reps {
+                open.top = info.comparison.unwrap_or(0);
+            }
             open.frame = info;
             if info.samples > 0 {
                 if open.cursor.zoom.is_some_and(|(_, b)| b >= info.samples) {
