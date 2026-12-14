@@ -23,7 +23,7 @@ pub enum Load {
 pub struct Cursor {
     pub pins: crate::local::Pins,
     pub correcting: Option<usize>,
-    pub zoom: Option<(usize, usize)>,
+    pub levels: Vec<Level>,
     pub hide_targets: bool,
     pub at: usize,
     pub mark: Option<usize>,
@@ -31,7 +31,41 @@ pub struct Cursor {
     pub lap: Option<usize>,
 }
 
+#[derive(Clone)]
+pub struct Level {
+    pub range: (usize, usize),
+    pub lap: Option<usize>,
+    pub at: usize,
+}
+
 impl Cursor {
+    pub fn zoom(&self) -> Option<(usize, usize)> {
+        self.levels.last().map(|l| l.range)
+    }
+    pub fn zoom_in(&mut self, bounds: (usize, usize)) -> bool {
+        let Some((a, b)) = self.range else {
+            return false;
+        };
+        if a >= b || a < bounds.0 || b > bounds.1 || (a, b) == bounds {
+            return false;
+        }
+        self.levels.push(Level {
+            range: (a, b),
+            lap: self.lap,
+            at: self.at,
+        });
+        self.at = self.at.clamp(a, b);
+        true
+    }
+    pub fn zoom_out(&mut self) {
+        if let Some(level) = self.levels.pop() {
+            self.mark = None;
+            self.range = Some(level.range);
+            self.lap = level.lap;
+            self.at = level.at;
+        }
+    }
+
     /// The highlighted samples: a pending mark stretches to the cursor.
     pub fn span(&self) -> Option<(usize, usize)> {
         self.mark
@@ -376,8 +410,8 @@ fn charts(
     buf: &mut Buffer,
 ) -> Frame {
     let mut title = "Pace · min/km".to_string();
-    if cursor.zoom.is_some() {
-        title.push_str(" · ZOOM")
+    if cursor.zoom().is_some() {
+        title.push_str(&format!(" · ZOOM {}", cursor.levels.len()))
     }
     if !windows.is_empty() && !cursor.hide_targets && area.width >= 53 {
         title.push_str(if crate::targets::matched(windows) {
@@ -437,7 +471,7 @@ fn charts(
         .render(Rect::new(area.x + 1, divider, 20, 1), buf);
 
     let (first, last) = cursor
-        .zoom
+        .zoom()
         .filter(|&(a, b)| a < b && b < streams.len())
         .unwrap_or((0, streams.len() - 1));
     let t0 = streams.time[first];
@@ -576,12 +610,20 @@ fn charts(
     if let Some(c) = streams.cadence[i].filter(|&c| c > 0.0) {
         readout.push(Span::styled(format!("  {c:.0} spm"), MUTED));
     }
-    let hint = if cursor.zoom.is_some() && cursor.mark.is_none() {
+    let hint = if cursor.zoom().is_some() && cursor.mark.is_none() && cursor.zoom() == cursor.range
+    {
         Span::styled("Esc zoom out ", ACCENT)
     } else if cursor.mark.is_some() {
         Span::styled("Space ends the range ", ORANGE)
     } else if cursor.range.is_some() {
-        Span::styled("z zoom · Esc clear ", MUTED)
+        Span::styled(
+            if cursor.zoom().is_some() {
+                "z zoom · Esc out "
+            } else {
+                "z zoom · Esc clear "
+            },
+            MUTED,
+        )
     } else {
         Span::styled("Space marks a range ", MUTED)
     };

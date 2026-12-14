@@ -345,7 +345,7 @@ impl View {
         let end = detail.frame.samples.saturating_sub(1);
         let cursor = &mut detail.cursor;
         let (first, last) = cursor
-            .zoom
+            .zoom()
             .filter(|&(a, b)| a < b && b <= end)
             .unwrap_or((0, end));
         let column = ((last - first + 1) / usize::from(detail.frame.graph.max(1))).max(1);
@@ -389,18 +389,15 @@ impl View {
                 }
             }
             keys::ZOOM => {
-                if let Some((a, b)) = cursor.range
-                    && a < b
-                    && a < end
-                {
-                    cursor.zoom = Some((a, b.min(end)));
-                    cursor.at = cursor.at.clamp(a, b.min(end));
+                if cursor.zoom_in((first, last)) {
                     detail.reps = false;
                     detail.top = 0;
+                } else {
+                    self.notice = Some("Mark a smaller range with Space twice".into());
                 }
             }
-            KeyCode::Esc if cursor.zoom.is_some() => {
-                cursor.zoom = None;
+            KeyCode::Esc if cursor.zoom().is_some() => {
+                cursor.zoom_out();
                 detail.reps = false;
                 detail.top = 0;
             }
@@ -447,7 +444,7 @@ impl View {
                     pins: std::mem::take(&mut cursor.pins),
                     hide_targets: cursor.hide_targets,
                     correcting: None,
-                    zoom: None,
+                    levels: vec![],
                     mark: None,
                     range: Some((laps[n].start, laps[n].end)),
                     lap: Some(n),
@@ -642,8 +639,14 @@ impl View {
             if let Some(i) = find(d.day, opened) {
                 d.pair = i;
                 let (run, plan) = detail::pair_of(&self.report, d.day, i);
-                if let Some(lap) = d.cursor.lap
-                    && run.and_then(|r| r.laps.get(lap)).map(|l| (l.start, l.end)) != d.cursor.range
+                let changed = |lap: usize, range: Option<(usize, usize)>| {
+                    run.and_then(|r| r.laps.get(lap)).map(|l| (l.start, l.end)) != range
+                };
+                if d.cursor.lap.is_some_and(|lap| changed(lap, d.cursor.range))
+                    || d.cursor
+                        .levels
+                        .iter()
+                        .any(|l| l.lap.is_some_and(|lap| changed(lap, Some(l.range))))
                 {
                     d.cursor = Cursor {
                         hide_targets: d.cursor.hide_targets,
@@ -793,8 +796,17 @@ impl View {
             }
 
             if info.samples > 0 {
-                if open.cursor.zoom.is_some_and(|(_, b)| b >= info.samples) {
-                    open.cursor.zoom = None;
+                if open
+                    .cursor
+                    .levels
+                    .first()
+                    .is_some_and(|l| l.range.1 >= info.samples)
+                    || open.cursor.span().is_some_and(|(_, b)| b >= info.samples)
+                {
+                    open.cursor.levels.clear();
+                    open.cursor.range = None;
+                    open.cursor.lap = None;
+                    open.cursor.mark = None;
                 }
                 open.cursor.at = open.cursor.at.min(info.samples - 1);
             }
@@ -2161,6 +2173,47 @@ mod tests {
         fresh.calendar[3].runs[0].laps[1].start += 1;
         v.replace(fresh);
         assert!(v.detail.as_ref().unwrap().cursor.pins.is_empty());
+    }
+    #[test]
+    fn nested_zoom_restores_cursor_lap_and_range() {
+        let report = crate::detail::tests::report();
+        let mut v = View::new(report.clone(), Settings::default());
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let data = HashMap::from([(
+            "i217772515".into(),
+            Load::Ready(crate::detail::tests::streams()),
+        )]);
+        let mut draw = |v: &mut View| {
+            t.draw(|f| v.draw(f, &data, true)).unwrap();
+            screen(&t)
+        };
+        type_keys(&mut v, "\n\n");
+        draw(&mut v);
+        type_keys(&mut v, "jjzl L z");
+        assert!(draw(&mut v).contains("ZOOM 2"));
+        let selected = v.detail.as_ref().unwrap().cursor.range.unwrap();
+        type_keys(&mut v, "z");
+        assert_eq!(v.detail.as_ref().unwrap().cursor.levels.len(), 2);
+        type_keys(&mut v, "0h\x1b");
+        let text = draw(&mut v);
+        assert!(
+            text.contains("ZOOM 1") && text.contains("11:00") && text.contains("16:00"),
+            "{text}"
+        );
+        let c = &v.detail.as_ref().unwrap().cursor;
+        assert_eq!(c.at, selected.1);
+        assert_eq!(c.range, Some(selected));
+        type_keys(&mut v, "\x1b");
+        let c = &v.detail.as_ref().unwrap().cursor;
+        assert_eq!(
+            (c.lap, c.range, c.zoom()),
+            (Some(1), Some((660, 960)), None)
+        );
+        type_keys(&mut v, "zl L z");
+        let mut fresh = report;
+        fresh.calendar[3].runs[0].laps[1].end -= 1;
+        v.replace(fresh);
+        assert!(v.detail.as_ref().unwrap().cursor.levels.is_empty());
     }
     #[test]
     fn zoom_uses_original_time_and_stops_at_selection_edges() {
