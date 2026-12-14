@@ -42,6 +42,7 @@ impl Cursor {
 #[derive(Clone, Copy, Default)]
 pub struct Frame {
     pub comparison: Option<u16>,
+    pub laps: Option<u16>,
     pub graph: u16,
     pub samples: usize,
 }
@@ -185,6 +186,7 @@ pub fn render(
             y += compare_height;
         }
         if laps_height > 0 {
+            frame.laps = Some(y);
             laps(
                 run,
                 streams,
@@ -584,6 +586,7 @@ fn charts(
     Frame {
         graph,
         comparison: None,
+        laps: None,
         samples: streams.len(),
     }
 }
@@ -625,7 +628,7 @@ fn stats_line(stats: &Stats) -> Line<'static> {
 fn range(run: &Run, streams: Option<&Streams>, cursor: &Cursor, area: Rect, buf: &mut Buffer) {
     let span = cursor.span();
     let name = match cursor.lap {
-        Some(n) if cursor.mark.is_none() => format!(
+        Some(n) if cursor.mark.is_none() && n < run.laps.len() => format!(
             "Lap {} · {}",
             n + 1,
             if run.laps[n].work { "work" } else { "rest" }

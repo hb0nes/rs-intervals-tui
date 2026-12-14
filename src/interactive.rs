@@ -260,11 +260,24 @@ impl View {
             .unwrap_or((0, end));
         let column = ((last - first + 1) / usize::from(detail.frame.graph.max(1))).max(1);
         let mut close = false;
+        if matches!(
+            key.code,
+            KeyCode::Char('h' | 'l' | 'H' | 'L' | '0' | '$' | 'g' | 'G')
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Left
+                | KeyCode::Right
+                | keys::MARK
+                | keys::TARGETS
+        ) {
+            detail.reps = false;
+            detail.top = 0;
+        }
         match key.code {
             KeyCode::Char('q') => close = true,
             keys::TARGETS => cursor.hide_targets = !cursor.hide_targets,
             keys::REPS => {
-                if let Some(y) = detail.frame.comparison {
+                if let Some(y) = detail.frame.comparison.or(detail.frame.laps) {
                     detail.reps = !detail.reps;
                     detail.top = if detail.reps { y } else { 0 }
                 }
@@ -316,9 +329,12 @@ impl View {
                 let n = match cursor.lap {
                     None if forward => 0,
                     None => laps.len() - 1,
-                    Some(n) if forward => (n + 1).min(laps.len() - 1),
-                    Some(n) => n.saturating_sub(1),
+                    Some(n) if forward => (n + 1) % laps.len(),
+                    Some(n) => (n + laps.len() - 1) % laps.len(),
                 };
+                if detail.top > 0 {
+                    detail.reps = true;
+                }
                 *cursor = Cursor {
                     at: laps[n].start,
                     hide_targets: cursor.hide_targets,
@@ -507,9 +523,24 @@ impl View {
             self.pair = i;
         }
         if let Some(d) = &mut self.detail
-            && let Some(i) = find(d.day, opened)
+            && opened.is_some()
         {
-            d.pair = i;
+            if let Some(i) = find(d.day, opened) {
+                d.pair = i;
+                let (run, _) = detail::pair_of(&self.report, d.day, i);
+                if let Some(lap) = d.cursor.lap
+                    && run.and_then(|r| r.laps.get(lap)).map(|l| (l.start, l.end)) != d.cursor.range
+                {
+                    d.cursor = Cursor {
+                        hide_targets: d.cursor.hide_targets,
+                        ..Cursor::default()
+                    };
+                }
+            } else {
+                // Never transfer marks or zoom to a different activity.
+                self.detail = None;
+                self.reveal = Some(Reveal::Panel);
+            }
         }
         self.clamp();
     }
@@ -619,7 +650,11 @@ impl View {
                 (width, height),
             );
             if open.reps {
-                open.top = info.comparison.unwrap_or(0);
+                open.top = info.comparison.or(info.laps).unwrap_or(0);
+                if let (Some(first), Some(n)) = (info.laps, open.cursor.lap) {
+                    let row = first + 2 + n as u16;
+                    open.top = open.top.max((row + 2).saturating_sub(height));
+                }
             }
             open.frame = info;
             if info.samples > 0 {
@@ -1889,6 +1924,38 @@ mod tests {
         ui::text(terminal.backend().buffer(), false)
     }
 
+    #[test]
+    fn lap_navigation_wraps_and_cursor_motion_reveals_charts() {
+        let mut v = View::new(crate::detail::tests::report(), Settings::default());
+        let mut t = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let data = HashMap::from([(
+            "i217772515".into(),
+            Load::Ready(crate::detail::tests::streams()),
+        )]);
+        let mut draw = |v: &mut View| {
+            t.draw(|f| v.draw(f, &data, true)).unwrap();
+            screen(&t)
+        };
+        type_keys(&mut v, "\n\n");
+        draw(&mut v);
+        type_keys(&mut v, "ik");
+        let text = draw(&mut v);
+        assert!(text.contains("▶10"), "{text}");
+        type_keys(&mut v, "j");
+        assert!(draw(&mut v).contains("▶1 "));
+        type_keys(&mut v, "l");
+        assert!(draw(&mut v).contains("Pace ·"));
+        assert_eq!(v.detail.as_ref().unwrap().top, 0);
+        type_keys(&mut v, "k");
+        let mut fresh = v.base.clone();
+        fresh.calendar[3].runs[0].laps.truncate(1);
+        v.replace(fresh.clone());
+        assert_eq!(v.detail.as_ref().unwrap().cursor.lap, None);
+        draw(&mut v);
+        fresh.calendar[3].runs[0].session.id = "different".into();
+        v.replace(fresh);
+        assert!(v.detail.is_none());
+    }
     #[test]
     fn zoom_uses_original_time_and_stops_at_selection_edges() {
         let report = crate::detail::tests::report();
