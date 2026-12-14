@@ -136,6 +136,9 @@ impl Editor {
         &self.script.blocks[block].steps[step]
     }
 
+    pub fn typing(&self) -> bool {
+        self.typing.is_some()
+    }
     fn snapshot(&self) -> State {
         State {
             event: self.event.clone(),

@@ -475,7 +475,12 @@ pub fn dashboard(
     let weeks = report.weeks.len() as u16;
     let wide = width >= TABLE + 2 + (weeks * 3 + 5).max(41);
     let left = weeks * row_height(width) + if width < 48 { 10 } else { 7 };
-    let days = crate::days::height(report, if wide { TABLE } else { width }, settings.cards);
+    let days = crate::days::height(
+        report,
+        if wide { TABLE } else { width },
+        settings.cards,
+        pick.map(|p| p.day / 7).or(report.current).unwrap_or(0),
+    );
     let charts_width = if wide { width - TABLE - 2 } else { width };
     let distance_height = volume_height(report, charts_width, true) + u16::from(pick.is_some());
     let time_height = volume_height(report, charts_width, false) + u16::from(pick.is_some());
@@ -573,7 +578,7 @@ pub fn zoom(
 ) -> Buffer {
     let minimum = match panel {
         0 => report.weeks.len() as u16 * row_height(width) + if width < 48 { 10 } else { 7 },
-        DAYS => crate::days::height(report, width, settings.cards),
+        DAYS => crate::days::height(report, width, settings.cards, day / 7),
         2 | 3 => volume_height(report, width, panel == 2) + 1,
         4 => 14,
         _ => 17,

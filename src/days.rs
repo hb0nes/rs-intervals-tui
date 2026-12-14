@@ -273,19 +273,52 @@ pub(crate) fn columns(width: u16) -> usize {
     usize::from((width.saturating_sub(4) + 1) / (CARD + 1)).clamp(1, SLOTS)
 }
 
-pub fn height(report: &Report, width: u16, cards: bool) -> u16 {
+fn card_rows(report: &Report, width: u16, week: usize) -> Vec<(u16, u16)> {
+    let cols = columns(width);
+    let mut y = 1;
+    (0..SLOTS)
+        .step_by(cols)
+        .map(|start| {
+            let full = (start..(start + cols).min(7)).any(|slot| {
+                let i = week * 7 + slot;
+                !report.calendar[i].runs.is_empty() || report.today_index.is_some_and(|t| i <= t)
+            });
+            let h = if full { CARD_HEIGHT } else { 6 };
+            let row = (y, h);
+            y += h + 1;
+            row
+        })
+        .collect()
+}
+
+pub fn height(report: &Report, width: u16, cards: bool, week: usize) -> u16 {
     if cards {
-        let rows = SLOTS.div_ceil(columns(width)) as u16;
-        2 + rows * CARD_HEIGHT + rows - 1
+        let (y, h) = *card_rows(report, width, week).last().unwrap();
+        y + h + 1
     } else {
-        let busiest = report
-            .calendar
-            .chunks(7)
-            .map(|week| week.iter().map(lines).sum())
-            .max()
-            .unwrap_or(7);
-        busiest + 5
+        report.calendar[week * 7..week * 7 + 7]
+            .iter()
+            .map(lines)
+            .sum::<u16>()
+            + 5
     }
+}
+
+pub fn selected_rows(report: &Report, width: u16, cards: bool, pick: Pick) -> (u16, u16) {
+    let week = pick.day / 7;
+    if cards {
+        return card_rows(report, width, week)[pick.day % 7 / columns(width)];
+    }
+    let pairs = report.calendar[pick.day].pairs();
+    let lines_in_pair =
+        |&(r, p): &(Option<usize>, Option<usize>)| u16::from(r.is_some()) + u16::from(p.is_some());
+    let y = 2
+        + report.calendar[week * 7..pick.day]
+            .iter()
+            .map(lines)
+            .sum::<u16>()
+        + pairs.iter().take(pick.pair).map(lines_in_pair).sum::<u16>();
+    (y, pairs.get(pick.pair).map_or(1, lines_in_pair))
 }
 
 pub fn render(report: &Report, area: Rect, buf: &mut Buffer, pick: Option<Pick>, cards: bool) {
@@ -573,13 +606,14 @@ fn grid(report: &Report, area: Rect, buf: &mut Buffer, week: usize, pick: Option
     let room = area.width.saturating_sub(4);
     let width = (room.saturating_sub(cols as u16 - 1) / cols as u16).max(1);
     let pad = 2 + (room.saturating_sub(cols as u16 * width + cols as u16 - 1)) / 2;
+    let rows = card_rows(report, area.width, week);
     for slot in 0..SLOTS {
         let (row, col) = (slot / cols, slot % cols);
         let rect = Rect::new(
             area.x + pad + col as u16 * (width + 1),
-            area.y + 1 + row as u16 * (CARD_HEIGHT + 1),
+            area.y + rows[row].0,
             width,
-            CARD_HEIGHT,
+            rows[row].1,
         );
         if slot == 7 {
             week_card(report, week, rect, buf);
@@ -630,14 +664,14 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, pick: Optio
         Line::styled(status, Style::new().fg(status_color).bold()),
     );
     if day.is_rest() {
-        Paragraph::new("rest")
-            .centered()
-            .fg(EDGE)
-            .render(Rect::new(area.x, area.y + 6, area.width, 1), buf);
+        Paragraph::new("rest").centered().fg(EDGE).render(
+            Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+            buf,
+        );
         return;
     }
     let run_area = Rect::new(area.x, area.y + 1, area.width, 7);
-    let plan_area = Rect::new(area.x, area.y + 8, area.width, 5);
+    let plan_area = Rect::new(area.x, area.bottom() - 5, area.width, 5);
     match pair.0 {
         Some(r) => run_card(&day.runs[r], run_area, buf, is_selected),
         None if pair.1.is_some_and(|p| day.plans[p].mark != Mark::Deleted)
@@ -788,6 +822,15 @@ fn week_card(report: &Report, week: usize, area: Rect, buf: &mut Buffer) {
         } else {
             ""
         };
+        if area.height < CARD_HEIGHT {
+            sides(
+                buf,
+                Rect::new(inner.x, inner.y + 2 + n as u16, inner.width, 1),
+                Line::styled(label, MUTED),
+                Line::styled(show(plan) + more, PLAN),
+            );
+            continue;
+        }
         let percent = (plan > 0.0).then(|| 100.0 * actual / plan);
         sides(
             buf,
@@ -891,7 +934,7 @@ mod tests {
     }
 
     fn draw(report: &Report, width: u16, cards: bool) -> String {
-        let area = Rect::new(0, 0, width, height(report, width, cards));
+        let area = Rect::new(0, 0, width, height(report, width, cards, 1));
         let mut buf = Buffer::empty(area);
         render(report, area, &mut buf, Some(9.into()), cards);
         text(&buf, false)
@@ -995,7 +1038,7 @@ mod tests {
     fn selected_day_is_tinted_in_both_layouts() {
         let report = week();
         for cards in [false, true] {
-            let area = Rect::new(0, 0, 85, height(&report, 85, cards));
+            let area = Rect::new(0, 0, 85, height(&report, 85, cards, 1));
             let mut buf = Buffer::empty(area);
             render(&report, area, &mut buf, Some(9.into()), cards);
             let plain = text(&buf, false);
@@ -1018,7 +1061,7 @@ mod tests {
         let copy = easy[0].clone();
         easy.push(copy);
         for (cards, pair) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
-            let area = Rect::new(0, 0, 85, height(&report, 85, cards));
+            let area = Rect::new(0, 0, 85, height(&report, 85, cards, 1));
             let mut buf = Buffer::empty(area);
             let pick = Pick {
                 day: 11,

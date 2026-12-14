@@ -98,6 +98,7 @@ pub enum Repeat {
 pub const PAST: &str = "Past the loaded weeks · start with a higher week count";
 
 pub struct Review {
+    folds: sheet::Folds,
     pub id: Uuid,
     at: usize,
     check: Check,
@@ -190,10 +191,18 @@ impl View {
         let KeyCode::Char(c) = code else {
             return code == KeyCode::Esc && self.selection.take().is_some();
         };
+        if let Some(action) = Palette::binding(self.focus == DAYS, self.focus <= DAYS, c) {
+            if c == '>' {
+                self.scale(110)
+            } else {
+                self.run(action);
+            }
+            return true;
+        }
         match c {
             'u' => self.travel(true),
             ':' => self.mode = Mode::Command(Palette::new(self.focus == DAYS, self.focus <= DAYS)),
-            'W' => self.review(false),
+
             _ if self.focus > DAYS => return false,
             'h' | 'j' | 'k' | 'l' | 'H' | 'L' if self.selection.is_some() => self.extend(c),
             'v' | 'V' => {
@@ -207,16 +216,6 @@ impl View {
                     }),
                 };
             }
-            'y' => self.yank(),
-            'd' => self.delete(),
-            'p' => self.paste(),
-            'm' => self.pick_up(),
-            '<' => self.scale(90),
-            '>' => self.scale(110),
-            'E' if self.focus == DAYS => self.edit_text(),
-            'e' if self.focus == DAYS => self.edit_steps(),
-            'o' if self.focus == DAYS => self.pick_template(),
-            'S' if self.focus == DAYS => self.save_template(),
             '.' => match self.last {
                 Some(Repeat::Delete) => self.delete(),
                 Some(Repeat::Paste) => self.paste(),
@@ -512,7 +511,15 @@ impl View {
         self.notice = Some(match self.take(&keys) {
             0 => "No planned workout here".into(),
             1 => format!("Yanked {}", self.name(keys[0])),
-            n => format!("Yanked {n} workouts"),
+            n => {
+                let events = &self.register.as_ref().unwrap().events;
+                let time = crate::days::clock(events.iter().map(|e| e.metrics.secs).sum());
+                let load: Option<f64> = events.iter().map(|e| e.metrics.load).sum();
+                format!(
+                    "Yanked {n} workouts · {time} · L{}",
+                    load.map_or("?".into(), |l| format!("{l:.0}"))
+                )
+            }
         });
         self.selection = None;
     }
@@ -657,6 +664,10 @@ impl View {
         self.draft.apply(carry.from, &self.base.events, edits);
         self.redraft();
         self.seek(first);
+        self.notice = Some(format!(
+            "Moved {} · u undo",
+            count(carry.events.len(), "workout")
+        ));
     }
 
     fn put_back(&mut self) {
@@ -678,6 +689,12 @@ impl View {
     fn run(&mut self, action: Action) -> bool {
         match action {
             Action::New => self.pick_template(),
+            Action::Blank => {
+                self.selection = None;
+                self.start_empty();
+            }
+            Action::Yank => self.yank(),
+            Action::Paste => self.paste(),
             Action::Steps => self.edit_steps(),
             Action::Text => self.edit_text(),
             Action::Rename => {
@@ -718,7 +735,8 @@ impl View {
         let id = Uuid::new_v4();
         self.mode = Mode::Review(Review {
             id,
-            at: 0,
+            at: 1,
+            folds: Default::default(),
             check: Check::Waiting,
             conflicts: Conflicts::new(),
             sending: None,
@@ -735,8 +753,42 @@ impl View {
             return;
         }
         let changes = &self.draft.changes;
-        let rows = sheet::review(&self.base, &self.report, changes, &review.conflicts);
+        let rows = sheet::review(
+            &self.base,
+            &self.report,
+            changes,
+            &review.conflicts,
+            &review.folds,
+        );
         match key.code {
+            KeyCode::Char(' ' | 'z') => {
+                let Some((header, date)) = rows
+                    .iter()
+                    .enumerate()
+                    .take(review.at + 1)
+                    .rev()
+                    .find_map(|(i, row)| Some((i, row.1.week?)))
+                else {
+                    return;
+                };
+                if key.code == KeyCode::Char('z') || review.at == header {
+                    if review
+                        .conflicts
+                        .keys()
+                        .any(|k| sheet::monday(&changes[k]) == date)
+                    {
+                        return;
+                    }
+                    if !review.folds.closed.remove(&date) {
+                        review.folds.closed.insert(date);
+                    }
+                    review.at = header;
+                } else if let Some(k) = rows.get(review.at).and_then(|r| r.0)
+                    && !review.folds.open.remove(&k)
+                {
+                    review.folds.open.insert(k);
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down => review.at = (review.at + 1).min(rows.len() - 1),
             KeyCode::Char('k') | KeyCode::Up => review.at = review.at.saturating_sub(1),
             KeyCode::Char(c @ ('o' | 't')) => {
@@ -756,11 +808,18 @@ impl View {
                 else {
                     return;
                 };
-                review.at = next_conflict(&rows, &review.conflicts).unwrap_or(0);
                 // The server's version is what the rest of the draft builds on from here.
                 self.base.events.retain(|e| e.key != key);
                 self.base.events.extend(theirs.clone());
                 self.draft.resolve(key, theirs, c == 'o');
+                let next = sheet::review(
+                    &self.base,
+                    &self.report,
+                    &self.draft.changes,
+                    &review.conflicts,
+                    &review.folds,
+                );
+                review.at = next_conflict(&next, &review.conflicts).unwrap_or(0);
                 self.refresh = Refresh::Requested;
                 self.redraft();
                 if self.draft.changes.is_empty() {
@@ -797,10 +856,19 @@ impl View {
         };
         match result {
             Ok(conflicts) => {
+                if !conflicts.is_empty() {
+                    review.folds.closed.clear();
+                }
                 review.conflicts = conflicts;
                 review.check = Check::Done;
                 let changes = &self.draft.changes;
-                let rows = sheet::review(&self.base, &self.report, changes, &review.conflicts);
+                let rows = sheet::review(
+                    &self.base,
+                    &self.report,
+                    changes,
+                    &review.conflicts,
+                    &review.folds,
+                );
                 review.at = next_conflict(&rows, &review.conflicts).unwrap_or(review.at);
             }
             Err(err) => review.check = Check::Failed(err),
@@ -936,6 +1004,16 @@ impl View {
         if keys.is_empty() {
             return;
         }
+        if self.notice.is_none() {
+            self.notice = Some(format!(
+                "Deleted {} · u undo",
+                if keys.len() == 1 {
+                    self.name(keys[0])
+                } else {
+                    count(keys.len(), "workout")
+                }
+            ));
+        }
         self.take(&keys);
         self.edit(keys.iter().map(|&key| (key, None)).collect());
         self.last = Some(Repeat::Delete);
@@ -977,6 +1055,14 @@ impl View {
         };
         self.redraft();
         self.return_to(at);
+        self.notice = Some(
+            if undo {
+                "Undone · Ctrl-R redo"
+            } else {
+                "Redone · u undo"
+            }
+            .into(),
+        );
         self.selection = None;
     }
 
@@ -994,11 +1080,27 @@ impl View {
                 false,
             );
         }
+        let mut kinds = [0; 4];
+        for c in self.draft.changes.values() {
+            kinds[match c.mark() {
+                Mark::New => 0,
+                Mark::Changed | Mark::None => 1,
+                Mark::Moved => 2,
+                Mark::Deleted => 3,
+            }] += 1;
+        }
+        let summary = ["+", "~", "↷", "-"]
+            .into_iter()
+            .zip(kinds)
+            .filter(|(_, n)| *n > 0)
+            .map(|(s, n)| format!("{s}{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         if changes > 0 && !matches!(self.mode, Mode::Quit) {
             lines.push(Line::from(vec![
                 bold(" DRAFT ".into()),
                 Span::raw(format!(
-                    " {}{} · :w send · u undo",
+                    " {}{} · {summary} · :w review · u undo",
                     count(changes, "change"),
                     self.effect()
                 )),
@@ -1015,7 +1117,10 @@ impl View {
                     [one] => one.name.clone(),
                     more => count(more.len(), "workout"),
                 };
-                let mut spans = vec![bold(format!(" Moving {what} "))];
+                let mut spans = vec![bold(format!(
+                    " MOVE · Moving {what} → {} ",
+                    self.report.date(self.day).format("%a %d")
+                ))];
                 spans.push(Span::raw(match &self.notice {
                     Some(notice) => format!(" {notice}"),
                     None => " hjkl HL carry · Enter drop · Esc put back".into(),
@@ -1058,10 +1163,15 @@ impl View {
             count(days, "day")
         };
         Line::from(vec![
-            Span::styled(format!(" {size} selected "), Style::new().fg(ORANGE).bold()),
-            Span::raw(
-                " hjkl HL extend · y yank · d delete · m move · < > scale · : more · Esc drop",
+            Span::styled(
+                format!(
+                    " VISUAL · {size} selected · {} → {} ",
+                    self.report.date(first).format("%a %d"),
+                    self.report.date(last).format("%a %d")
+                ),
+                Style::new().fg(ORANGE).bold(),
             ),
+            Span::raw(" y yank · d delete · m move · Esc"),
         ])
     }
 
@@ -1124,7 +1234,13 @@ impl View {
 
     fn draw_review(&self, review: &Review, buf: &mut Buffer, area: Rect) {
         let changes = &self.draft.changes;
-        let list = sheet::review(&self.base, &self.report, changes, &review.conflicts);
+        let list = sheet::review(
+            &self.base,
+            &self.report,
+            changes,
+            &review.conflicts,
+            &review.folds,
+        );
         let list_locked = list
             .get(review.at)
             .and_then(|r| r.0)
@@ -1151,8 +1267,10 @@ impl View {
                     "o keep yours · t take theirs · j/k move · Esc back".into()
                 }
             }
-            _ if review.leave => "Enter send and quit · j/k scroll · Esc back".into(),
-            _ => "Enter send · j/k scroll · Esc back".into(),
+            _ if review.leave => {
+                "Enter send and quit · Space details · z week · j/k scroll · Esc back".into()
+            }
+            _ => "Enter send · Space details · z week · j/k scroll · Esc back".into(),
         };
         // What went wrong has to be seen, wherever the list is scrolled to.
         let at = match review.check {

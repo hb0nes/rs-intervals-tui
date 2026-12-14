@@ -1,6 +1,7 @@
 //! Panels over the dashboard: the frame they share, and the review before sending.
 
-use std::collections::BTreeMap;
+use chrono::{Datelike, Days, NaiveDate};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::{
     buffer::Buffer,
@@ -21,6 +22,7 @@ use crate::{
 /// One line of a sheet, with a part held to the right edge.
 #[derive(Default)]
 pub struct Row {
+    pub week: Option<NaiveDate>,
     pub left: Line<'static>,
     pub right: Line<'static>,
 }
@@ -109,25 +111,99 @@ pub fn warning(text: impl Into<String>, color: Color) -> Row {
 /// The server's version of workouts that changed there too; `None` when one is gone.
 pub type Conflicts = BTreeMap<PlanKey, Option<PlanEvent>>;
 
+#[derive(Default)]
+pub struct Folds {
+    pub open: BTreeSet<PlanKey>,
+    pub closed: BTreeSet<NaiveDate>,
+}
+pub fn monday(c: &Change) -> NaiveDate {
+    let date = c.base.as_ref().or(c.now.as_ref()).unwrap().day();
+    date - Days::new(u64::from(date.weekday().num_days_from_monday()))
+}
+fn details(c: &Change, server: Option<&PlanEvent>) -> Vec<Row> {
+    let mut rows = vec![];
+    let mut add = |side: &str, e: &PlanEvent, color| {
+        let hard = clock(e.metrics.zones[2..].iter().sum());
+        rows.push(
+            Row::new(Line::styled(
+                format!(
+                    "  {side} · {}  {}",
+                    e.start.format("%a %m-%d %H:%M"),
+                    e.name
+                ),
+                color,
+            ))
+            .right(format!("{hard} hard")),
+        );
+        for l in e.description.lines().filter(|l| !l.trim().is_empty()) {
+            let chars = l.chars().collect::<Vec<_>>();
+            for chunk in chars.chunks(64) {
+                rows.push(Row::new(Line::styled(
+                    format!("    {}", chunk.iter().collect::<String>()),
+                    MUTED,
+                )));
+            }
+        }
+    };
+    if let Some(before) = &c.base {
+        add("Before", before, PLAN)
+    }
+    if let Some(e) = server {
+        add("Server", e, ORANGE)
+    }
+    if let Some(after) = &c.now {
+        add("Draft", after, EASY)
+    } else {
+        rows.push(warning("  Draft · delete workout", HARD))
+    }
+    rows
+}
 /// The draft as a list of changes by day, with what it does to each week below.
 pub fn review(
     base: &Report,
     report: &Report,
     changes: &Changes,
     conflicts: &Conflicts,
+    folds: &Folds,
 ) -> Vec<(Option<PlanKey>, Row)> {
     let mut list: Vec<(&PlanKey, &Change)> = changes.iter().collect();
     list.sort_by_key(|(key, c)| {
         let first = c.base.as_ref().or(c.now.as_ref()).map(|e| e.start);
         (first, **key)
     });
-    let mut rows: Vec<_> = list
-        .into_iter()
-        .map(|(key, change)| {
+    let mut rows = vec![];
+    for group in list.chunk_by(|a, b| monday(a.1) == monday(b.1)) {
+        let date = monday(group[0].1);
+        let folded = folds.closed.contains(&date);
+        let icon = if folded { "▸" } else { "▾" };
+        let label = format!(
+            "{icon} Week {} · {}",
+            date.iso_week().week(),
+            date.format("%b %d")
+        );
+        rows.push((
+            None,
+            Row {
+                week: Some(date),
+                ..Row::new(Line::styled(label, ACCENT))
+                    .right(crate::planner::count(group.len(), "change"))
+            },
+        ));
+        if folded {
+            continue;
+        }
+        for &(key, c) in group {
             let conflict = conflicts.get(key).map(Option::as_ref);
-            (Some(*key), change_row(change, conflict))
-        })
-        .collect();
+            rows.push((Some(*key), change_row(c, conflict)));
+            if folds.open.contains(key) {
+                rows.extend(
+                    details(c, conflict.flatten())
+                        .into_iter()
+                        .map(|r| (None, r)),
+                );
+            }
+        }
+    }
     rows.push((None, Row::default()));
     let effects = effects(base, report, |week| report.weeks[week].drafted);
     rows.extend(effects.into_iter().map(|row| (None, row)));
