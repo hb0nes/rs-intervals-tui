@@ -2,11 +2,13 @@ mod daily;
 mod data;
 mod days;
 mod detail;
+mod draft;
 mod graph;
 mod interactive;
 mod settings;
 mod theme;
 mod ui;
+mod workout;
 
 use std::{
     fs::File,

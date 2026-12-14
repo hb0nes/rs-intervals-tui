@@ -78,8 +78,10 @@ struct PlanEvent {
 
 struct Metrics { secs: f64, meters: f64, load: Option<f64>, zones: [f64; 7], steps: Vec<Step> }
 
+struct Change { base: Option<PlanEvent>, now: Option<PlanEvent> }   // no base = new, no now = deleted
+
 struct Draft {
-    changes: BTreeMap<PlanKey, Option<PlanEvent>>,   // None = deleted
+    changes: BTreeMap<PlanKey, Change>,              // `base` is the version the edit started from
     undo: Vec<Snapshot>, redo: Vec<Snapshot>,        // earlier `changes`, plus the cursor
 }
 
@@ -323,7 +325,7 @@ Intervals.icu plans.
 | # | Phase | Status |
 |---|---|---|
 | 0 | Every workout visible and reachable | done |
-| 1 | Draft and delete | not started |
+| 1 | Draft and delete | done |
 | 2 | Sending | not started |
 | 3 | Select, yank, paste, move | not started |
 | 4 | Workout text and `E` | not started |

@@ -1,13 +1,18 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     io::Write,
     process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{Datelike, Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    draft::{Changes, Mark},
+    workout::{Metrics, PlanEvent, PlanKey},
+};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Totals {
@@ -24,11 +29,15 @@ impl Totals {
         (self.easy + self.hard > 0.0).then(|| 100.0 * self.easy / (self.easy + self.hard))
     }
 
-    fn add(&mut self, run: &Workout, zones: impl Iterator<Item = (bool, f64)>) {
+    fn add(
+        &mut self,
+        (secs, meters, load): (f64, f64, Option<f64>),
+        zones: impl Iterator<Item = (bool, f64)>,
+    ) {
         self.count += 1;
-        self.load += run.load.unwrap_or_default();
-        self.km += run.distance.unwrap_or_default() / 1_000.0;
-        self.hours += run.moving_time.unwrap_or_default() / 3_600.0;
+        self.load += load.unwrap_or_default();
+        self.km += meters / 1_000.0;
+        self.hours += secs / 3_600.0;
         for (easy, seconds) in zones {
             if easy {
                 self.easy += seconds / 60.0;
@@ -45,6 +54,9 @@ pub struct Week {
     pub actual: Totals,
     pub plan: Totals,
     pub form: Option<Condition>,
+    /// The plan here has changes that are not sent yet.
+    #[serde(default)]
+    pub drafted: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -128,6 +140,8 @@ pub struct Run {
     pub gap: Option<f64>,
     pub cadence: Option<f64>,
     pub compliance: Option<f64>,
+    /// Server id of the planned workout it was matched to, and that workout's place in the day.
+    pub event: Option<i64>,
     pub plan: Option<usize>,
     pub laps: Vec<Lap>,
 }
@@ -140,7 +154,7 @@ pub struct Lap {
     pub zone: Option<u8>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub depth: u8,
     pub label: String,
@@ -151,11 +165,15 @@ pub struct Step {
     pub reps: Option<u32>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Planned {
+    pub key: PlanKey,
     pub session: Session,
     pub steps: Vec<Step>,
     pub done: bool,
+    /// A run has been matched to it, here or outside the loaded days.
+    pub locked: bool,
+    pub mark: Mark,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -185,12 +203,14 @@ impl Day {
         pairs
     }
 
-    /// How many planned workouts of the day are the same as this one, itself included.
+    /// How many planned workouts of the day are the same as this one, itself included,
+    /// leaving out deleted ones.
     pub fn copies(&self, plan: usize) -> usize {
         let Session { name, secs, .. } = &self.plans[plan].session;
         self.plans
             .iter()
             .filter(|p| p.session.name == *name && p.session.secs == *secs)
+            .filter(|p| p.mark != Mark::Deleted)
             .count()
     }
 
@@ -199,7 +219,7 @@ impl Day {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Report {
     pub weeks: Vec<Week>,
     pub days: Vec<Option<Condition>>,
@@ -209,6 +229,12 @@ pub struct Report {
     pub calendar: Vec<Day>,
     #[serde(default)]
     pub zones: Zones,
+    /// Every planned run in range, as on the server. `weeks`, `days` and `calendar` derive from it.
+    #[serde(default)]
+    pub events: Vec<PlanEvent>,
+    /// Projected condition for each day after today, also for days with nothing planned.
+    #[serde(default)]
+    pub forecast: Vec<Option<Condition>>,
 }
 
 #[derive(Deserialize)]
@@ -275,7 +301,14 @@ struct Workout {
     compliance: Option<f64>,
     paired_event_id: Option<i64>,
     paired_activity_id: Option<String>,
+    description: Option<String>,
+    updated: Option<String>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, serde_json::Value>,
 }
+
+/// Event fields a copy or a resend keeps, untouched.
+const EXTRA: [&str; 5] = ["target", "indoor", "color", "tags", "sub_type"];
 
 impl Workout {
     fn day(&self) -> Result<NaiveDate> {
@@ -411,6 +444,8 @@ impl Report {
             today_index: rebase(self.today_index, 7 * start, 7 * len),
             calendar: self.calendar[7 * start..7 * (start + len)].to_vec(),
             zones: self.zones.clone(),
+            events: Vec::new(),
+            forecast: Vec::new(),
         }
     }
 
@@ -469,11 +504,14 @@ impl Report {
                     actual: Totals::default(),
                     plan: Totals::default(),
                     form: None,
+                    drafted: false,
                 })
                 .collect(),
             days: vec![None; 7 * (2 * n + 1)],
             calendar: vec![Day::default(); 7 * (2 * n + 1)],
             zones: Zones::default(),
+            events: Vec::new(),
+            forecast: vec![None; 7 * (2 * n + 1)],
         }
     }
 
@@ -496,7 +534,6 @@ impl Report {
             .into_iter()
             .map(|i| (i.id, i.icu_intervals))
             .collect();
-        let mut paired = Vec::new();
         for act in activities.iter().filter(|w| w.is_run()) {
             let day = act.day()?;
             let Some(i) = day_index(day).filter(|_| day <= today) else {
@@ -537,8 +574,13 @@ impl Report {
             // Each lap counts by its average zone, as the plan counts each step. Per-second
             // zone times would count every surge past the Z2 bound; they are only the fallback.
             let totals = &mut self.weeks[i / 7].actual;
+            let size = (
+                act.moving_time.unwrap_or_default(),
+                act.distance.unwrap_or_default(),
+                act.load,
+            );
             if profile.iter().all(|&(_, zone)| zone > 0) {
-                totals.add(act, profile.iter().map(|&(secs, zone)| (zone <= 2, secs)));
+                totals.add(size, profile.iter().map(|&(secs, zone)| (zone <= 2, secs)));
             } else {
                 let zones = if act.use_gap_zone_times.unwrap_or(false) {
                     act.gap_zone_times.as_ref().or(act.pace_zone_times.as_ref())
@@ -546,9 +588,8 @@ impl Report {
                     act.pace_zone_times.as_ref()
                 };
                 let seconds = zones.into_iter().flatten().enumerate();
-                totals.add(act, seconds.map(|(zone, &s)| (zone < 2, s)));
+                totals.add(size, seconds.map(|(zone, &s)| (zone < 2, s)));
             }
-            paired.push((i, self.calendar[i].runs.len(), act.paired_event_id));
             self.calendar[i].runs.push(Run {
                 session: act.session(profile),
                 hr: act.average_heartrate,
@@ -557,6 +598,7 @@ impl Report {
                 gap: act.gap,
                 cadence: act.average_cadence.map(|c| 2.0 * c),
                 compliance: act.compliance,
+                event: act.paired_event_id,
                 plan: None,
                 laps: laps.into_iter().map(|(lap, _)| lap).collect(),
             });
@@ -565,77 +607,195 @@ impl Report {
             (&a.start_date_local, a.paired_activity_id.is_none())
                 .cmp(&(&b.start_date_local, b.paired_activity_id.is_none()))
         });
-        for event in &events {
+        for event in &mut events {
             let day = event.day()?;
             let Some(i) = day_index(day) else { continue };
             if let (Some(fitness), Some(fatigue)) = (event.icu_ctl, event.icu_atl)
                 && day > today
             {
-                self.days[i] = Some(Condition {
+                let condition = Condition {
                     fitness,
                     fatigue,
                     projected: true,
-                });
+                };
+                self.days[i] = Some(condition);
+                self.forecast[i] = Some(condition);
             }
             if event.is_run() {
-                let zones = event.workout_doc.as_ref().and_then(|p| p.zones.as_ref());
-                self.weeks[i / 7].plan.add(
-                    event,
-                    zones
-                        .into_iter()
-                        .flatten()
-                        .map(|z| (matches!(z.id.as_str(), "Z1" | "Z2"), z.secs)),
-                );
-                let mut steps = Vec::new();
-                let mut profile = Vec::new();
-                if let Some(doc) = &event.workout_doc {
-                    self.steps(&doc.steps, 0, &mut steps, &mut profile);
-                    if profile.is_empty() {
-                        profile.extend(
-                            zones
-                                .into_iter()
-                                .flatten()
-                                .filter(|z| z.secs > 0.0)
-                                .map(|z| {
-                                    (z.secs, z.id.trim_start_matches('Z').parse().unwrap_or(0))
-                                }),
-                        );
-                    }
-                }
-                self.calendar[i].plans.push(Planned {
-                    session: event.session(profile),
-                    steps,
-                    done: false,
-                });
-            }
-        }
-        for (i, run, event) in paired {
-            let Some(event) = event.map(|id| id.to_string()) else {
-                continue;
-            };
-            let day = &mut self.calendar[i];
-            if let Some(p) = day.plans.iter().position(|p| p.session.id == event) {
-                day.plans[p].done = true;
-                day.runs[run].plan = Some(p);
+                let planned = self.plan_event(event)?;
+                self.events.push(planned);
             }
         }
         for w in wellness {
             let day = NaiveDate::parse_from_str(&w.id, "%Y-%m-%d")
                 .context("Invalid Intervals.icu wellness date")?;
-            if let (Some(i), Some(fitness), Some(fatigue)) = (day_index(day), w.ctl, w.atl)
-                && day <= today
-            {
-                self.days[i] = Some(Condition {
+            if let (Some(i), Some(fitness), Some(fatigue)) = (day_index(day), w.ctl, w.atl) {
+                let condition = Condition {
                     fitness,
                     fatigue,
-                    projected: false,
-                });
+                    projected: day > today,
+                };
+                if day <= today {
+                    self.days[i] = Some(condition);
+                } else {
+                    self.forecast[i] = Some(condition);
+                }
             }
         }
-        for (week, days) in self.weeks.iter_mut().zip(self.days.as_chunks::<7>().0) {
+        *self = self.drafted(&Changes::new());
+        Ok(())
+    }
+
+    fn plan_event(&self, event: &mut Workout) -> Result<PlanEvent> {
+        let mut metrics = Metrics {
+            secs: event.moving_time.unwrap_or_default(),
+            meters: event.distance.unwrap_or_default(),
+            load: event.load,
+            ..Metrics::default()
+        };
+        if let Some(doc) = &event.workout_doc {
+            for zone in doc.zones.iter().flatten() {
+                let n = zone.id.trim_start_matches('Z').parse::<usize>();
+                if let Some(secs) = n
+                    .ok()
+                    .and_then(|n| metrics.zones.get_mut(n.checked_sub(1)?))
+                {
+                    *secs += zone.secs;
+                }
+            }
+            self.steps(&doc.steps, 0, &mut metrics.steps, &mut metrics.profile);
+            if metrics.profile.is_empty() {
+                metrics.profile = (1..).zip(metrics.zones).map(|(z, s)| (s, z)).collect();
+                metrics.profile.retain(|&(secs, _)| secs > 0.0);
+            }
+        }
+        Ok(PlanEvent {
+            key: PlanKey::Sent(event.id.as_i64().unwrap_or_default()),
+            start: NaiveDateTime::parse_from_str(&event.start_date_local, "%Y-%m-%dT%H:%M:%S")
+                .context("Invalid Intervals.icu workout date")?,
+            sport: event.sport.clone().unwrap_or_else(|| "Run".into()),
+            name: event.name.clone().unwrap_or_else(|| "Run".into()),
+            description: event.description.take().unwrap_or_default(),
+            metrics,
+            paired: event.paired_activity_id.is_some(),
+            updated: event.updated.take(),
+            extra: EXTRA
+                .iter()
+                .filter_map(|&k| Some((k.into(), event.rest.remove(k)?)))
+                .filter(|(_, v): &(String, _)| !v.is_null())
+                .collect(),
+        })
+    }
+
+    pub fn day_index(&self, date: NaiveDate) -> Option<usize> {
+        usize::try_from((date - self.weeks[0].start).num_days())
+            .ok()
+            .filter(|&i| i < self.days.len())
+    }
+
+    /// This report with the plan as `changes` would leave it. Deleted workouts stay on their
+    /// day, marked, but count for nothing.
+    pub fn drafted(&self, changes: &Changes) -> Self {
+        let mut out = self.clone();
+        for week in &mut out.weeks {
+            week.plan = Totals::default();
+            week.drafted = false;
+        }
+        for day in &mut out.calendar {
+            day.plans.clear();
+        }
+        // Load the draft adds to each day, for the effect on fitness and fatigue.
+        let mut extra = vec![0.0; self.days.len()];
+        for event in &self.events {
+            if let Some(i) = self.day_index(event.day()) {
+                extra[i] -= event.metrics.load.unwrap_or_default();
+            }
+        }
+        let mut plans: Vec<(&PlanEvent, Mark)> = self
+            .events
+            .iter()
+            .filter(|e| !changes.contains_key(&e.key))
+            .map(|e| (e, Mark::None))
+            .chain(
+                changes
+                    .values()
+                    .filter_map(|c| Some((c.shown()?, c.mark()))),
+            )
+            .collect();
+        plans.sort_by_key(|(e, _)| (e.start, !e.paired, e.key));
+        for base in changes.values().filter_map(|c| c.base.as_ref()) {
+            if let Some(i) = self.day_index(base.day()) {
+                out.weeks[i / 7].drafted = true;
+            }
+        }
+        for (event, mark) in plans {
+            let Some(i) = self.day_index(event.day()) else {
+                continue;
+            };
+            let m = &event.metrics;
+            let week = &mut out.weeks[i / 7];
+            week.drafted |= mark != Mark::None;
+            if mark != Mark::Deleted {
+                extra[i] += m.load.unwrap_or_default();
+                let zones = m.zones.iter().enumerate().map(|(z, &secs)| (z < 2, secs));
+                week.plan.add((m.secs, m.meters, m.load), zones);
+            }
+            out.calendar[i].plans.push(Planned {
+                key: event.key,
+                session: Session {
+                    id: String::new(),
+                    name: event.name.clone(),
+                    secs: m.secs,
+                    km: m.meters / 1_000.0,
+                    load: m.load,
+                    profile: m.profile.clone(),
+                },
+                steps: m.steps.clone(),
+                done: false,
+                locked: event.paired,
+                mark,
+            });
+        }
+        for day in &mut out.calendar {
+            for run in &mut day.runs {
+                let key = run.event.map(PlanKey::Sent);
+                run.plan = day.plans.iter().position(|p| Some(p.key) == key);
+                if let Some(p) = run.plan {
+                    day.plans[p].done = true;
+                    day.plans[p].locked = true;
+                }
+            }
+        }
+        // A day's load moves fitness and fatigue toward itself over 42 and 7 days. The server's
+        // own projection covers the plan it knows; the draft adds the rest. What was planned for
+        // days gone by, or for today once there is a run, no longer counts.
+        let today = self.today_index.unwrap_or(0);
+        let (mut fitness, mut fatigue) = (0.0, 0.0);
+        for i in today..out.days.len() {
+            let load = if i == today && !out.calendar[i].runs.is_empty() {
+                0.0
+            } else {
+                extra[i]
+            };
+            fitness += (load - fitness) * (1.0 - (-1.0_f64 / 42.0).exp());
+            fatigue += (load - fatigue) * (1.0 - (-1.0_f64 / 7.0).exp());
+            let planned = out.calendar[i]
+                .plans
+                .iter()
+                .any(|p| p.mark != Mark::Deleted);
+            let forecast = self.forecast.get(i).copied().flatten();
+            out.days[i] = self.days[i]
+                .or(forecast.filter(|_| planned))
+                .map(|c| Condition {
+                    fitness: c.fitness + fitness,
+                    fatigue: c.fatigue + fatigue,
+                    ..c
+                });
+        }
+        for (week, days) in out.weeks.iter_mut().zip(out.days.as_chunks::<7>().0) {
             week.form = days.iter().rev().find_map(|&day| day);
         }
-        Ok(())
+        out
     }
 
     fn steps(&self, raw: &[RawStep], depth: u8, out: &mut Vec<Step>, profile: &mut Vec<(f64, u8)>) {
@@ -946,6 +1106,73 @@ pub(crate) mod tests {
             )
             .unwrap();
         report
+    }
+
+    #[test]
+    fn a_draft_moves_totals_and_form_by_the_difference() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let plan = |id: i64, day: &str, load: f64, ctl: f64, atl: f64| {
+            json!({"id":id, "start_date_local":format!("2026-12-{day}T00:00:00"), "type":"Run",
+                "name":"Easy", "moving_time":3000, "icu_training_load":load, "icu_ctl":ctl, "icu_atl":atl,
+                "workout_doc":{"zoneTimes":[{"id":"Z1","secs":3000}]}})
+        };
+        // What the server projects with 43 on Friday and 27 on Saturday.
+        let decay = |c: f64, load: f64, n: f64| c + (load - c) * (1.0 - (-1.0 / n).exp());
+        let (f4, a4) = (decay(30.0, 43.0, 42.0), decay(40.0, 43.0, 7.0));
+        let (f5, a5) = (decay(f4, 27.0, 42.0), decay(a4, 27.0, 7.0));
+        let mut report = Report::empty(today, 1);
+        report
+            .fill(
+                today,
+                Vec::new(),
+                serde_json::from_value(json!([
+                    plan(4, "04", 43.0, f4, a4),
+                    plan(5, "05", 27.0, f5, a5)
+                ]))
+                .unwrap(),
+                serde_json::from_value(json!([{"id":"2026-12-03","ctl":30,"atl":40},
+                    {"id":"2026-12-08","ctl":20,"atl":10}]))
+                .unwrap(),
+                Vec::new(),
+            )
+            .unwrap();
+        let mut draft = crate::draft::Draft::default();
+        let at = crate::draft::At {
+            date: today,
+            pair: 0,
+        };
+        draft.apply(at, &report.events, [(PlanKey::Sent(4), None)]);
+        let drafted = report.drafted(&draft.changes);
+        let week = &drafted.weeks[1];
+        assert_eq!(
+            (week.plan.load, week.plan.count, week.plan.easy),
+            (27.0, 1, 50.0)
+        );
+        assert!(week.drafted && !drafted.weeks[0].drafted);
+        assert_eq!(drafted.calendar[11].plans[0].mark, Mark::Deleted);
+        let (f, a) = (decay(30.0, 0.0, 42.0), decay(40.0, 0.0, 7.0));
+        let form = drafted.weeks[1].form.unwrap();
+        assert!((form.fitness - decay(f, 27.0, 42.0)).abs() < 1e-9);
+        assert!((form.fatigue - decay(a, 27.0, 7.0)).abs() < 1e-9);
+
+        // A workout on an empty day brings that day's projection out.
+        assert!(report.days[15].is_none());
+        let moved = PlanEvent {
+            start: NaiveDate::from_ymd_opt(2026, 12, 8).unwrap().into(),
+            ..report.events[0].clone()
+        };
+        draft.apply(at, &report.events, [(moved.key, Some(moved))]);
+        let drafted = report.drafted(&draft.changes);
+        assert!(drafted.days[15].unwrap().projected && drafted.weeks[0].form.is_none());
+        assert!(drafted.weeks[1].drafted && drafted.weeks[2].drafted);
+        assert_eq!(drafted.weeks[2].plan.load, 43.0);
+        draft.undo();
+        draft.undo();
+        let plain = serde_json::to_string(&report).unwrap();
+        assert_eq!(
+            serde_json::to_string(&report.drafted(&draft.changes)).unwrap(),
+            plain
+        );
     }
 
     #[test]

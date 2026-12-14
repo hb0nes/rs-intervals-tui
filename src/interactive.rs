@@ -13,11 +13,13 @@ use ratatui::{
 };
 
 use crate::{
-    data::{Report, Streams},
+    data::{Planned, Report, Streams},
     days::Pick,
     detail::{self, Cursor, Load},
+    draft::{At, Draft, Edit, Mark},
     settings::Settings,
-    ui::{self, ACCENT, DAYS, PANEL_NAMES},
+    ui::{self, ACCENT, DAYS, ORANGE, PANEL_NAMES},
+    workout::PlanKey,
 };
 
 /// What the next dashboard draw scrolls into view.
@@ -37,7 +39,6 @@ enum Refresh {
     Failed(String),
 }
 
-#[derive(Default)]
 struct View {
     focus: usize,
     day: usize,
@@ -52,6 +53,14 @@ struct View {
     /// Cards per row in the Days panel, from the last draw.
     columns: usize,
     refresh: Refresh,
+    /// The plan as on Intervals.icu, and as the draft leaves it.
+    base: Report,
+    report: Report,
+    draft: Draft,
+    /// Shown in place of the keys until the next one is pressed.
+    notice: Option<String>,
+    /// Quitting waits for an answer about unsent changes.
+    asking: bool,
 }
 
 struct Zoom {
@@ -69,18 +78,37 @@ struct Detail {
 }
 
 impl View {
-    fn new(report: &Report, settings: Settings) -> Self {
+    fn new(report: Report, settings: Settings) -> Self {
         Self {
+            focus: 0,
             day: report.today_index.unwrap_or(0),
+            pair: 0,
+            dashboard_top: 0,
+            height: 0,
+            reveal: None,
             settings,
-            ..Self::default()
+            zoom: None,
+            detail: None,
+            columns: 0,
+            refresh: Refresh::Idle,
+            base: report.clone(),
+            report,
+            draft: Draft::default(),
+            notice: None,
+            asking: false,
         }
     }
 
-    fn press(&mut self, key: KeyEvent, report: &Report) -> bool {
+    /// Handles a key; false ends the program.
+    fn press(&mut self, key: KeyEvent) -> bool {
+        self.notice = None;
+        if self.asking {
+            return self.answer(key);
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('c') => return false,
+                KeyCode::Char('c') => return self.quit(),
+                KeyCode::Char('r') if self.on_dashboard() => self.travel(false),
                 KeyCode::Char('d' | 'u') => {
                     let top = match (&mut self.detail, &mut self.zoom) {
                         (Some(detail), _) => &mut detail.top,
@@ -111,7 +139,7 @@ impl View {
             return true;
         }
         if self.detail.is_some() {
-            self.press_detail(key, report);
+            self.press_detail(key);
             return true;
         }
         let code = match key.code {
@@ -133,7 +161,9 @@ impl View {
                 }
                 self.reveal = Some(Reveal::Panel);
             }
-            KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.navigate(c, report),
+            KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'L')) => self.navigate(c),
+            KeyCode::Char('u') if self.zoom.is_none() => self.travel(true),
+            KeyCode::Char('d') if self.focus <= DAYS && self.zoom.is_none() => self.delete(),
             KeyCode::Enter if self.focus == 0 && self.zoom.is_none() => {
                 self.focus = DAYS;
                 self.reveal = Some(Reveal::Panel);
@@ -148,15 +178,15 @@ impl View {
                 });
             }
             KeyCode::Enter if self.focus > DAYS && self.zoom.is_none() => {
-                let len = report.weeks.len().div_ceil(2);
+                let len = self.report.weeks.len().div_ceil(2);
                 let start = (self.day / 7)
                     .saturating_sub(len / 2)
-                    .min(report.weeks.len() - len);
+                    .min(self.report.weeks.len() - len);
                 self.zoom = Some(Zoom { start, len, top: 0 });
             }
             KeyCode::Esc | KeyCode::Char('q') => {
                 if self.zoom.take().is_none() {
-                    return false;
+                    return self.quit();
                 }
                 self.reveal = Some(Reveal::Panel);
             }
@@ -165,11 +195,11 @@ impl View {
         true
     }
 
-    fn press_detail(&mut self, key: KeyEvent, report: &Report) {
+    fn press_detail(&mut self, key: KeyEvent) {
         let Some(detail) = &mut self.detail else {
             return;
         };
-        let (run, _) = detail::pair_of(report, detail.day, detail.pair);
+        let (run, _) = detail::pair_of(&self.report, detail.day, detail.pair);
         let laps = run.map_or(&[][..], |r| &r.laps);
         let last = detail.frame.samples.saturating_sub(1);
         let column = (detail.frame.samples / usize::from(detail.frame.graph.max(1))).max(1);
@@ -216,7 +246,7 @@ impl View {
                 };
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                let count = report.calendar[detail.day].pairs().len().max(1);
+                let count = self.report.calendar[detail.day].pairs().len().max(1);
                 let forward =
                     key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
                 detail.pair = (detail.pair + if forward { 1 } else { count - 1 }) % count;
@@ -232,6 +262,117 @@ impl View {
         }
     }
 
+    fn on_dashboard(&self) -> bool {
+        self.detail.is_none() && self.zoom.is_none()
+    }
+
+    /// Ends the program, unless unsent changes need a decision first.
+    fn quit(&mut self) -> bool {
+        self.asking = !self.draft.changes.is_empty();
+        self.asking
+    }
+
+    fn answer(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('d') => return false,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
+            KeyCode::Esc => self.asking = false,
+            _ => {}
+        }
+        true
+    }
+
+    /// The planned workouts an operation works on: the one under the cursor, or on the overview
+    /// the whole week. Finished ones are only counted.
+    fn targets(&self) -> (Vec<PlanKey>, usize) {
+        let days = if self.focus == DAYS {
+            self.day..self.day + 1
+        } else {
+            let monday = self.day / 7 * 7;
+            monday..monday + 7
+        };
+        let mut plans: Vec<&Planned> = Vec::new();
+        for day in &self.report.calendar[days] {
+            let pair = day.pairs().get(self.pair).and_then(|p| p.1);
+            plans.extend(
+                (day.plans.iter().enumerate())
+                    .filter(|&(i, p)| {
+                        p.mark != Mark::Deleted && (self.focus != DAYS || pair == Some(i))
+                    })
+                    .map(|(_, p)| p),
+            );
+        }
+        let (locked, open): (Vec<&Planned>, _) = plans.into_iter().partition(|p| p.locked);
+        (open.iter().map(|p| p.key).collect(), locked.len())
+    }
+
+    fn delete(&mut self) {
+        let (keys, locked) = self.targets();
+        self.edit(keys.iter().map(|&key| (key, None)).collect());
+        self.notice = match (keys.len(), locked) {
+            (0, 0) => Some("No planned workout here".into()),
+            (0, 1) if self.focus == DAYS => Some("Already run, so it's locked".into()),
+            (_, 0) => None,
+            (_, n) => Some(format!(
+                "{n} already run, left as {}",
+                if n == 1 { "it is" } else { "they are" }
+            )),
+        };
+    }
+
+    /// One undo step. Returns whether the draft changed.
+    fn edit(&mut self, edits: Vec<Edit>) -> bool {
+        let at = At {
+            date: self.report.date(self.day),
+            pair: self.pair,
+        };
+        let changed = self.draft.apply(at, &self.base.events, edits);
+        if changed {
+            self.redraft();
+        }
+        changed
+    }
+
+    fn redraft(&mut self) {
+        self.report = self.base.drafted(&self.draft.changes);
+        self.clamp();
+    }
+
+    /// Undoes or redoes a step and goes to where it was made.
+    fn travel(&mut self, undo: bool) {
+        let at = if undo {
+            self.draft.undo()
+        } else {
+            self.draft.redo()
+        };
+        let Some(at) = at else {
+            self.notice = Some(format!("Nothing to {}", if undo { "undo" } else { "redo" }));
+            return;
+        };
+        if let Some(day) = self.report.day_index(at.date) {
+            (self.day, self.pair) = (day, at.pair);
+        }
+        self.redraft();
+        self.reveal = Some(if self.focus == 0 {
+            Reveal::Week
+        } else {
+            Reveal::Panel
+        });
+    }
+
+    fn last_pair(&self, day: usize) -> usize {
+        self.report.calendar[day].pairs().len().saturating_sub(1)
+    }
+
+    /// Keeps the cursor on a workout the day still has.
+    fn clamp(&mut self) {
+        self.pair = self.pair.min(self.last_pair(self.day));
+        let last = self.detail.as_ref().map(|d| self.last_pair(d.day));
+        if let (Some(detail), Some(last)) = (&mut self.detail, last) {
+            detail.pair = detail.pair.min(last);
+        }
+    }
+
     fn go(&mut self, day: usize) {
         (self.day, self.pair) = (day, 0);
     }
@@ -239,41 +380,40 @@ impl View {
     /// hjkl move through what the focused panel lays out: weeks down the overview, workouts in
     /// the Days panel, weeks across the bar charts and days across the line charts. H/L change
     /// week wherever h/l move by day.
-    fn navigate(&mut self, c: char, report: &Report) {
+    fn navigate(&mut self, c: char) {
         let weekly_chart = matches!(self.focus, 2 | 3);
         if self.zoom.is_some() {
             match c {
-                'h' | 'l' => self.step(c == 'l', weekly_chart, report),
-                'H' | 'L' => self.step(c == 'L', true, report),
+                'h' | 'l' => self.step(c == 'l', weekly_chart),
+                'H' | 'L' => self.step(c == 'L', true),
                 _ => {}
             }
             return;
         }
-        let weeks = report.weeks.len();
+        let weeks = self.report.weeks.len();
         let week = self.day / 7;
         let wrap =
             |i: usize, forward: bool, len: usize| (i + if forward { 1 } else { len - 1 }) % len;
         match (self.focus, c) {
             (0, 'j' | 'k') => {
-                self.select_week(wrap(week, c == 'j', weeks), report);
+                self.select_week(wrap(week, c == 'j', weeks));
                 self.reveal = Some(Reveal::Week);
             }
             (DAYS, 'H' | 'L') => {
-                let days = report.days.len();
+                let days = self.report.days.len();
                 self.go((self.day + if c == 'L' { 7 } else { days - 7 }) % days);
                 self.reveal = Some(Reveal::Panel);
             }
             (DAYS, _) => {
                 // j/k pass through every workout of a day before leaving it.
-                let last = |day: usize| report.calendar[day].pairs().len().saturating_sub(1);
                 match c {
-                    'j' if self.pair < last(self.day) => self.pair += 1,
+                    'j' if self.pair < self.last_pair(self.day) => self.pair += 1,
                     'k' if self.pair > 0 => self.pair -= 1,
                     _ => {
                         let cols = if self.settings.cards { self.columns } else { 1 };
                         self.go(week * 7 + crate::days::step(self.day % 7, c, cols));
                         if c == 'k' {
-                            self.pair = last(self.day);
+                            self.pair = self.last_pair(self.day);
                         }
                     }
                 }
@@ -281,19 +421,19 @@ impl View {
             }
             (2 | 3, 'h' | 'l' | 'H' | 'L') => {
                 let forward = c.eq_ignore_ascii_case(&'l');
-                self.select_week(wrap(week, forward, weeks), report);
+                self.select_week(wrap(week, forward, weeks));
             }
             (_, 'h' | 'l') if !weekly_chart && self.focus > DAYS => {
-                self.go(wrap(self.day, c == 'l', report.days.len()));
+                self.go(wrap(self.day, c == 'l', self.report.days.len()));
             }
             (_, 'H' | 'L') if self.focus > DAYS => {
-                self.select_week(wrap(week, c == 'L', weeks), report);
+                self.select_week(wrap(week, c == 'L', weeks));
             }
             _ => {}
         }
     }
 
-    fn step(&mut self, forward: bool, weekly: bool, report: &Report) {
+    fn step(&mut self, forward: bool, weekly: bool) {
         let step = |i: usize, len: usize| {
             if forward {
                 (i + 1).min(len - 1)
@@ -302,12 +442,12 @@ impl View {
             }
         };
         if weekly {
-            let week = step(self.day / 7, report.weeks.len());
+            let week = step(self.day / 7, self.report.weeks.len());
             if week != self.day / 7 {
-                self.select_week(week, report);
+                self.select_week(week);
             }
         } else {
-            self.go(step(self.day, report.days.len()));
+            self.go(step(self.day, self.report.days.len()));
         }
         if let Some(zoom) = &mut self.zoom {
             let week = self.day / 7;
@@ -319,15 +459,19 @@ impl View {
     }
 
     /// Lands on today in the current week, Monday in any other.
-    fn select_week(&mut self, week: usize, report: &Report) {
-        let today = report.today_index.filter(|today| today / 7 == week);
+    fn select_week(&mut self, week: usize) {
+        let today = self.report.today_index.filter(|today| today / 7 == week);
         self.go(today.unwrap_or(week * 7));
     }
 
-    /// Keeps the view on the same dates when a refreshed report starts `shift` days later,
-    /// as it does once a new week begins.
-    fn rebase(&mut self, shift: i64, report: &Report) {
-        let days = report.days.len();
+    /// Takes in a refreshed report. The draft stays on top of it, and the view on the same
+    /// dates when the report starts later, as it does once a new week begins.
+    fn replace(&mut self, fresh: Report) {
+        let shift = (fresh.weeks[0].start - self.base.weeks[0].start).num_days();
+        self.draft.settle(&fresh.events);
+        self.report = fresh.drafted(&self.draft.changes);
+        self.base = fresh;
+        let days = self.report.days.len();
         let moved = |day: usize| {
             usize::try_from(day as i64 - shift)
                 .ok()
@@ -335,63 +479,117 @@ impl View {
         };
         match moved(self.day) {
             Some(day) => self.day = day,
-            None => self.go(report.today_index.unwrap_or(0)),
+            None => self.go(self.report.today_index.unwrap_or(0)),
         }
-        let pairs = report.calendar[self.day].pairs().len();
-        self.pair = self.pair.min(pairs.saturating_sub(1));
         self.detail = self.detail.take().and_then(|mut detail| {
             detail.day = moved(detail.day)?;
-            let pairs = report.calendar[detail.day].pairs().len();
-            detail.pair = detail.pair.min(pairs.saturating_sub(1));
             Some(detail)
         });
         if let Some(zoom) = &mut self.zoom {
             let start = zoom.start as i64 - shift / 7;
-            zoom.start = start.clamp(0, (report.weeks.len() - zoom.len) as i64) as usize;
+            zoom.start = start.clamp(0, (self.report.weeks.len() - zoom.len) as i64) as usize;
         }
+        self.clamp();
     }
 
     /// Activities whose streams should be on hand: the open day, or the day picked in the Days panel.
-    fn wanted(&self, report: &Report) -> Vec<String> {
+    fn wanted(&self) -> Vec<String> {
         let day = match &self.detail {
             Some(detail) => detail.day,
             None if self.focus == DAYS && self.zoom.is_none() => self.day,
             None => return Vec::new(),
         };
-        report.calendar[day]
+        self.report.calendar[day]
             .runs
             .iter()
             .map(|r| r.session.id.clone())
             .collect()
     }
 
-    /// Where the user is, and the keys that work there.
-    fn footer(&self, report: &Report) -> (String, String) {
+    /// The lines under the page: the draft while there is one, then a question, a notice, or
+    /// where the user is and the keys that work there.
+    fn footer(&self) -> Vec<Line<'static>> {
+        let changes = self.draft.changes.len();
+        let bold = |text: String, color| Span::styled(text, Style::new().fg(color).bold());
+        let mut lines = Vec::new();
+        if self.asking {
+            lines.push(Line::from(vec![
+                bold(format!(" {} ", count(changes, "unsent change")), ORANGE),
+                Span::raw(" d discard · Esc stay"),
+            ]));
+            return lines;
+        }
+        if changes > 0 {
+            lines.push(Line::from(vec![
+                bold(" DRAFT ".into(), ORANGE),
+                Span::raw(format!(
+                    " {}{} · u undo",
+                    count(changes, "change"),
+                    self.effect()
+                )),
+            ]));
+        }
+        if let Some(notice) = &self.notice {
+            lines.push(Line::from(bold(format!(" {notice}"), ORANGE)));
+        } else {
+            let (label, help) = self.keys();
+            lines.push(Line::from(vec![bold(label, ACCENT), Span::raw(help)]));
+        }
+        lines
+    }
+
+    /// What the draft does to the week under the cursor.
+    fn effect(&self) -> String {
+        let week = self.day / 7;
+        let (old, new) = (&self.base.weeks[week], &self.report.weeks[week]);
+        let mut out = String::new();
+        let (a, b) = (old.plan.load.round(), new.plan.load.round());
+        if a != b {
+            out += &format!(" · load {a:.0} → {b:.0}");
+        }
+        let form = |report: &Report| {
+            let days = 7 * week..7 * week + 7;
+            let last = days.rev().find(|&d| report.days[d].is_some())?;
+            Some((last, report.days[last]?.form().round()))
+        };
+        if let (Some((_, a)), Some((day, b))) = (form(&self.base), form(&self.report))
+            && a != b
+        {
+            let day = self.report.date(day).format("%a");
+            out += &format!(" · Form {day} {a:+.0} → {b:+.0}");
+        }
+        out
+    }
+
+    fn keys(&self) -> (String, String) {
         let (label, help) = if let Some(open) = &self.detail {
-            let (run, plan) = detail::pair_of(report, open.day, open.pair);
+            let (run, plan) = detail::pair_of(&self.report, open.day, open.pair);
             let name = run
                 .map(|r| &r.session)
                 .or(plan.map(|p| &p.session))
                 .map_or("Rest", |s| s.name.as_str());
             (
-                format!(" › {} · {name} ", report.date(open.day).format("%a %d %b")),
+                format!(
+                    " › {} · {name} ",
+                    self.report.date(open.day).format("%a %d %b")
+                ),
                 "h/l move · H/L jump · Space mark · j/k laps · Tab session · Esc clear · q back",
             )
         } else if let Some(zoom) = &self.zoom {
-            let end = report.weeks[zoom.start + zoom.len - 1].start + chrono::Days::new(6);
+            let end = self.report.weeks[zoom.start + zoom.len - 1].start + chrono::Days::new(6);
             (
                 format!(
                     " {}  {} to {} ",
                     PANEL_NAMES[self.focus],
-                    report.weeks[zoom.start].start.format("%m-%d"),
+                    self.report.weeks[zoom.start].start.format("%m-%d"),
                     end.format("%m-%d")
                 ),
                 "h/l pan · H/L weeks · Tab/⇧Tab panels · Ctrl-D/U scroll · q/Esc back",
             )
         } else {
             let keys = match self.focus {
-                0 => "j/k weeks · Enter days",
-                DAYS => "hjkl workouts · H/L weeks · Enter open",
+                0 => "j/k weeks · Enter days · d delete",
+                DAYS => "hjkl workouts · H/L weeks · Enter open · d delete",
                 2 | 3 => "h/l weeks · Enter zoom",
                 _ => "h/l days · H/L weeks · Enter zoom",
             };
@@ -415,28 +613,23 @@ impl View {
         (label, help)
     }
 
-    fn draw(
-        &mut self,
-        frame: &mut Frame<'_>,
-        report: &Report,
-        streams: &HashMap<String, Load>,
-        color: bool,
-    ) {
+    fn draw(&mut self, frame: &mut Frame<'_>, streams: &HashMap<String, Load>, color: bool) {
         let area = frame.area();
         if area.width < 30 || area.height < 5 {
             frame.render_widget(Paragraph::new("Widen terminal · q quit"), area);
             return;
         }
         let width = area.width.min(240);
-        let (label, help) = self.footer(report);
-        let footer = wrapped(&format!("{label}{help}"), width).min(4);
+        let lines = self.footer();
+        let rows = lines.iter().map(|line| wrapped(&line.to_string(), width));
+        let footer = rows.sum::<u16>().min(area.height / 3);
         let height = area.height - footer;
         self.height = height;
         let (source, top): (Buffer, u16) = if let Some(open) = &mut self.detail {
-            let (run, _) = detail::pair_of(report, open.day, open.pair);
+            let (run, _) = detail::pair_of(&self.report, open.day, open.pair);
             let load = run.and_then(|r| streams.get(&r.session.id));
             let (source, info) = detail::render(
-                report,
+                &self.report,
                 open.day,
                 open.pair,
                 &open.cursor,
@@ -451,7 +644,7 @@ impl View {
             open.top = open.top.min(source.area.height.saturating_sub(height));
             (source, open.top)
         } else if let Some(zoom) = &mut self.zoom {
-            let window = report.window(zoom.start, zoom.len);
+            let window = self.report.window(zoom.start, zoom.len);
             let source = ui::zoom(
                 &window,
                 self.focus,
@@ -466,7 +659,8 @@ impl View {
                 day: self.day,
                 pair: self.pair,
             };
-            let (mut source, panels) = ui::dashboard(report, width, Some(pick), &self.settings);
+            let (mut source, panels) =
+                ui::dashboard(&self.report, width, Some(pick), &self.settings);
             self.columns = crate::days::columns(panels[DAYS].width);
             let panel = panels[self.focus];
             for x in panel.x..panel.right() {
@@ -508,12 +702,8 @@ impl View {
                 frame.buffer_mut()[(x, y)] = source[(x, y + top)].clone();
             }
         }
-        let line = Line::from(vec![
-            Span::styled(label, Style::new().fg(ACCENT).bold()),
-            Span::raw(help),
-        ]);
         frame.render_widget(
-            Paragraph::new(line).wrap(ratatui::widgets::Wrap { trim: true }),
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
             Rect::new(0, height, width, footer),
         );
         self.settings.theme.apply(frame.buffer_mut());
@@ -525,6 +715,11 @@ impl View {
             }
         }
     }
+}
+
+/// "1 change", "2 changes".
+fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Lines `text` takes once wrapped at spaces, as `Wrap` does it.
@@ -542,10 +737,10 @@ fn wrapped(text: &str, width: u16) -> u16 {
     lines
 }
 
-pub fn run(mut report: Report, color: bool) -> io::Result<()> {
+pub fn run(report: Report, color: bool) -> io::Result<()> {
     let result = (|| {
         let mut terminal = ratatui::try_init()?;
-        let mut view = View::new(&report, Settings::load());
+        let mut view = View::new(report, Settings::load());
         let mut streams: HashMap<String, Load> = HashMap::new();
         let (sender, receiver) = mpsc::channel();
         let (refreshed_tx, refreshed) = mpsc::channel();
@@ -553,7 +748,7 @@ pub fn run(mut report: Report, color: bool) -> io::Result<()> {
         loop {
             if view.refresh == Refresh::Requested {
                 view.refresh = Refresh::Running;
-                let weeks = report.weeks.len() / 2;
+                let weeks = view.report.weeks.len() / 2;
                 let sender = refreshed_tx.clone();
                 thread::spawn(move || {
                     let result = Report::load(Local::now().date_naive(), weeks);
@@ -563,9 +758,7 @@ pub fn run(mut report: Report, color: bool) -> io::Result<()> {
             if let Ok(result) = refreshed.try_recv() {
                 match result {
                     Ok(fresh) => {
-                        let shift = (fresh.weeks[0].start - report.weeks[0].start).num_days();
-                        report = fresh;
-                        view.rebase(shift, &report);
+                        view.replace(fresh);
                         streams.clear();
                         view.refresh = Refresh::Idle;
                     }
@@ -573,7 +766,7 @@ pub fn run(mut report: Report, color: bool) -> io::Result<()> {
                 }
                 dirty = true;
             }
-            for id in view.wanted(&report) {
+            for id in view.wanted() {
                 if !streams.contains_key(&id) {
                     streams.insert(id.clone(), Load::Pending);
                     let sender = sender.clone();
@@ -588,7 +781,7 @@ pub fn run(mut report: Report, color: bool) -> io::Result<()> {
                 dirty = true;
             }
             if dirty {
-                terminal.draw(|frame| view.draw(frame, &report, &streams, color))?;
+                terminal.draw(|frame| view.draw(frame, &streams, color))?;
                 dirty = false;
             }
             if !event::poll(Duration::from_millis(100))? {
@@ -598,7 +791,7 @@ pub fn run(mut report: Report, color: bool) -> io::Result<()> {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let opening = view.detail.is_none();
                     let before = view.settings;
-                    if !view.press(key, &report) {
+                    if !view.press(key) {
                         break;
                     }
                     if view.settings != before {
@@ -639,27 +832,31 @@ mod tests {
     #[test]
     fn refresh_runs_once_at_a_time_and_keeps_the_selected_date() {
         let report = report();
-        let mut view = View::new(&report, Settings::default());
+        let mut view = View::new(report.clone(), Settings::default());
         view.focus = DAYS;
-        view.press(key(KeyCode::Enter), &report);
-        assert!(view.press(char_key('R'), &report));
+        let later = |days: u64| {
+            let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+            Report::empty(today + chrono::Days::new(days), 4)
+        };
+        view.press(key(KeyCode::Enter));
+        assert!(view.press(char_key('R')));
         assert!(view.refresh == Refresh::Requested);
         view.refresh = Refresh::Running;
-        view.press(char_key('r'), &report);
+        view.press(char_key('r'));
         assert!(
             view.refresh == Refresh::Running,
             "no second fetch while one runs"
         );
         assert!(view.detail.is_some(), "R works inside an open day");
         let day = view.day;
-        view.rebase(7, &report);
+        view.replace(later(7));
         assert_eq!(
             view.day,
             day - 7,
             "a week later the same date sits a week earlier"
         );
         assert_eq!(view.detail.as_ref().map(|d| d.day), Some(day - 7));
-        view.rebase(7 * 20, &report);
+        view.replace(later(7 * 20));
         assert_eq!(view.day, report.today_index.unwrap());
         assert!(view.detail.is_none(), "a day that left the window closes");
     }
@@ -672,17 +869,16 @@ mod tests {
                 name: name.into(),
                 ..Default::default()
             },
-            steps: Vec::new(),
-            done: false,
+            ..Default::default()
         };
         report.calendar[29].plans = vec![plan("Easy 50m"), plan("Easy 50m")];
-        let mut view = View::new(&report, Settings::default());
+        let mut view = View::new(report.clone(), Settings::default());
         (view.focus, view.day) = (DAYS, 28);
         for cards in [false, true] {
             (view.settings.cards, view.columns) = (cards, 1);
             let mut seen = Vec::new();
             for c in "jjjkkk".chars() {
-                view.press(char_key(c), &report);
+                view.press(char_key(c));
                 seen.push((view.day, view.pair));
             }
             assert_eq!(
@@ -693,20 +889,20 @@ mod tests {
         }
         for (keys, day) in [("lL", 36), ("H", 29), ("HHHHH", 57), ("L", 1)] {
             for c in keys.chars() {
-                view.press(char_key(c), &report);
+                view.press(char_key(c));
             }
             assert_eq!((view.day, view.pair), (day, 0), "{keys}");
         }
         view.day = 29;
-        view.press(char_key('j'), &report);
-        view.press(key(KeyCode::Enter), &report);
+        view.press(char_key('j'));
+        view.press(key(KeyCode::Enter));
         assert_eq!(
             view.detail.as_ref().unwrap().pair,
             1,
             "opens the one picked"
         );
-        view.press(key(KeyCode::Tab), &report);
-        view.press(char_key('q'), &report);
+        view.press(key(KeyCode::Tab));
+        view.press(char_key('q'));
         assert_eq!(
             (view.day, view.pair),
             (29, 0),
@@ -714,16 +910,102 @@ mod tests {
         );
     }
 
+    fn drafting() -> View {
+        let mut report = report();
+        let mut plan = |id, day, name: &str, paired| {
+            let mut event = crate::draft::tests::event(id, day, name);
+            event.metrics.secs = 3_000.0;
+            event.metrics.load = Some(40.0);
+            event.paired = paired;
+            report.events.push(event);
+        };
+        plan(1, 4, "Easy 50m", true);
+        plan(2, 4, "Easy 50m", false);
+        plan(3, 5, "Sub-T 4x6m", false);
+        report.days[33] = Some(crate::data::Condition {
+            fitness: 30.0,
+            fatigue: 40.0,
+            projected: true,
+        });
+        let report = report.drafted(&Default::default());
+        let mut view = View::new(report, Settings::default());
+        (view.focus, view.day) = (DAYS, 32);
+        view
+    }
+
+    fn footer(view: &View) -> String {
+        let lines = view.footer();
+        lines
+            .iter()
+            .map(|l| {
+                format!(
+                    "{l}
+"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deleting_dims_the_row_and_undo_restores_the_screen() {
+        let mut view = drafting();
+        let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
+        let mut look = |view: &mut View| {
+            terminal
+                .draw(|f| view.draw(f, &HashMap::new(), true))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        view.press(char_key('d'));
+        assert!(footer(&view).contains("locked"), "{}", footer(&view));
+        view.press(char_key('j'));
+        let before = look(&mut view);
+        view.press(char_key('d'));
+        assert_eq!(view.report.weeks[4].plan.load, 80.0);
+        let line = footer(&view);
+        assert!(
+            line.contains("DRAFT  1 change · load 120 → 80 · Form Sat -10 → -"),
+            "{line}"
+        );
+        let plain: String = look(&mut view).content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            plain.contains("- deleted") && !plain.contains("×2"),
+            "{plain}"
+        );
+        view.press(char_key('u'));
+        assert_eq!(look(&mut view), before);
+        view.press(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(view.draft.changes.len(), 1);
+
+        (view.focus, view.day) = (0, 28);
+        view.press(char_key('d'));
+        assert!(footer(&view).contains("1 already run, left as it is"));
+        assert_eq!(view.report.weeks[4].plan.count, 1);
+        view.replace(view.base.clone());
+        assert_eq!(view.draft.changes.len(), 2, "a refresh keeps the draft");
+
+        assert!(view.press(char_key('q')), "unsent changes hold the door");
+        assert!(footer(&view).contains("2 unsent changes"));
+        view.press(key(KeyCode::Esc));
+        assert!(view.press(char_key('q')) && !view.press(char_key('d')));
+        view.asking = false;
+        view.press(char_key('u'));
+        assert_eq!((view.day, view.draft.changes.len()), (28, 1));
+        view.press(char_key('u'));
+        assert_eq!((view.day, view.pair), (32, 1), "undo goes to the change");
+        assert!(!view.press(char_key('q')));
+    }
+
     #[test]
     fn footer_shows_all_its_keys_at_any_width() {
         let report = report();
         for width in [40, 80, 120, 160, 200] {
             for focus in 0..PANEL_NAMES.len() {
-                let mut view = View::new(&report, Settings::default());
+                let mut view = View::new(report.clone(), Settings::default());
                 view.focus = focus;
                 let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
                 terminal
-                    .draw(|f| view.draw(f, &report, &HashMap::new(), false))
+                    .draw(|f| view.draw(f, &HashMap::new(), false))
                     .unwrap();
                 let plain = screen(&terminal);
                 assert!(
@@ -737,11 +1019,11 @@ mod tests {
     #[test]
     fn keys_move_spatially_and_wrap() {
         let report = report();
-        let mut view = View::new(&report, Settings::default());
+        let mut view = View::new(report.clone(), Settings::default());
         let today = report.today_index.unwrap();
         let press = |view: &mut View, keys: &str| {
             for c in keys.chars() {
-                view.press(char_key(c), &report);
+                view.press(char_key(c));
             }
         };
         press(&mut view, "j");
@@ -761,7 +1043,7 @@ mod tests {
             "h/l no longer switch panels"
         );
 
-        view.press(key(KeyCode::Enter), &report);
+        view.press(key(KeyCode::Enter));
         assert_eq!(
             (view.focus, view.day),
             (DAYS, today),
@@ -786,49 +1068,47 @@ mod tests {
             "cards move by rows and wrap in a column"
         );
 
-        view.press(key(KeyCode::Tab), &report);
+        view.press(key(KeyCode::Tab));
         press(&mut view, "h");
         assert_eq!((view.focus, view.day), (2, 21), "bar charts step weeks");
-        view.press(key(KeyCode::Tab), &report);
-        view.press(key(KeyCode::Tab), &report);
+        view.press(key(KeyCode::Tab));
+        view.press(key(KeyCode::Tab));
         press(&mut view, "l");
         assert_eq!((view.focus, view.day), (4, 22), "line charts step days");
         press(&mut view, "L");
         assert_eq!(view.day, today);
 
-        view.press(key(KeyCode::Enter), &report);
+        view.press(key(KeyCode::Enter));
         let day = view.day;
         press(&mut view, "l");
         assert_eq!(view.day, day + 1);
         press(&mut view, "LLLLLLLLLL");
         assert_eq!((view.day / 7, view.zoom.as_ref().unwrap().start), (8, 4));
-        view.press(key(KeyCode::Tab), &report);
-        view.press(key(KeyCode::Tab), &report);
+        view.press(key(KeyCode::Tab));
+        view.press(key(KeyCode::Tab));
         assert_eq!(view.focus, 2, "zoom skips the days panel");
-        assert!(view.press(char_key('q'), &report));
+        assert!(view.press(char_key('q')));
         assert!(view.zoom.is_none());
-        assert!(!view.press(char_key('q'), &report));
+        assert!(!view.press(char_key('q')));
     }
 
     #[test]
     fn control_scroll_moves_half_a_page_and_survives_redraw() {
         let report = report();
-        let mut view = View::new(&report, Settings::default());
+        let mut view = View::new(report.clone(), Settings::default());
         let mut terminal = Terminal::new(TestBackend::new(140, 25)).unwrap();
         let streams = HashMap::new();
         let mut draw = |view: &mut View| {
-            terminal
-                .draw(|f| view.draw(f, &report, &streams, false))
-                .unwrap();
+            terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         };
         draw(&mut view);
         let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         let up = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        view.press(down, &report);
+        view.press(down);
         draw(&mut view);
         assert_eq!(view.dashboard_top, view.height / 2);
         assert_eq!((view.day, view.focus), (report.today_index.unwrap(), 0));
-        view.press(up, &report);
+        view.press(up);
         draw(&mut view);
         assert_eq!(view.dashboard_top, 0);
     }
@@ -840,20 +1120,18 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(140, 25)).unwrap();
         let streams = HashMap::new();
         let mut draw = |view: &mut View| {
-            terminal
-                .draw(|f| view.draw(f, &report, &streams, false))
-                .unwrap();
+            terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         };
         let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         for (to, focus) in [(key(KeyCode::BackTab), 0), (key(KeyCode::Tab), 2)] {
-            let mut view = View::new(&report, Settings::default());
-            view.press(key(KeyCode::Tab), &report);
+            let mut view = View::new(report.clone(), Settings::default());
+            view.press(key(KeyCode::Tab));
             for _ in 0..3 {
-                view.press(down, &report);
+                view.press(down);
             }
             draw(&mut view);
             assert!(view.dashboard_top > 1);
-            view.press(to, &report);
+            view.press(to);
             draw(&mut view);
             assert_eq!((view.focus, view.dashboard_top), (focus, 0));
         }
@@ -866,78 +1144,63 @@ mod tests {
     #[test]
     fn days_panel_opens_a_day_and_measures_marked_ranges_and_laps() {
         let report = crate::detail::tests::report();
-        let mut view = View::new(&report, Settings::default());
+        let mut view = View::new(report.clone(), Settings::default());
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let mut streams = HashMap::new();
-        view.press(key(KeyCode::Tab), &report);
+        view.press(key(KeyCode::Tab));
         assert_eq!(view.focus, DAYS);
-        view.press(char_key('k'), &report);
+        view.press(char_key('k'));
         assert_eq!(view.day, 2);
-        assert!(view.wanted(&report).is_empty());
-        view.press(char_key('j'), &report);
-        assert_eq!(view.wanted(&report), ["i217772515"]);
+        assert!(view.wanted().is_empty());
+        view.press(char_key('j'));
+        assert_eq!(view.wanted(), ["i217772515"]);
 
-        terminal
-            .draw(|f| view.draw(f, &report, &streams, false))
-            .unwrap();
+        terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         assert!(screen(&terminal).contains("│ run"));
-        view.press(
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            &report,
-        );
-        terminal
-            .draw(|f| view.draw(f, &report, &streams, false))
-            .unwrap();
+        view.press(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         assert!(view.settings.cards && screen(&terminal).contains("✓ 115%"));
 
-        view.press(key(KeyCode::Enter), &report);
-        terminal
-            .draw(|f| view.draw(f, &report, &streams, false))
-            .unwrap();
+        view.press(key(KeyCode::Enter));
+        terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         assert!(screen(&terminal).contains("Loading streams"));
         streams.insert(
             "i217772515".to_string(),
             Load::Ready(crate::detail::tests::streams()),
         );
-        terminal
-            .draw(|f| view.draw(f, &report, &streams, false))
-            .unwrap();
+        terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         let column = 2700 / 111;
-        view.press(char_key('l'), &report);
-        view.press(char_key(' '), &report);
-        view.press(char_key('L'), &report);
-        terminal
-            .draw(|f| view.draw(f, &report, &streams, false))
-            .unwrap();
+        view.press(char_key('l'));
+        view.press(char_key(' '));
+        view.press(char_key('L'));
+        terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         assert!(screen(&terminal).contains("Range · measuring"));
-        view.press(char_key(' '), &report);
+        view.press(char_key(' '));
         let cursor = view.detail.as_ref().unwrap().cursor;
         assert_eq!(
             (cursor.mark, cursor.range),
             (None, Some((column, 11 * column)))
         );
-        terminal
-            .draw(|f| view.draw(f, &report, &streams, false))
-            .unwrap();
+        terminal.draw(|f| view.draw(f, &streams, false)).unwrap();
         assert!(
             screen(&terminal).contains("0:24 → 4:24"),
             "{}",
             screen(&terminal)
         );
 
-        view.press(char_key('j'), &report);
-        view.press(char_key('j'), &report);
+        view.press(char_key('j'));
+        view.press(char_key('j'));
         let cursor = view.detail.as_ref().unwrap().cursor;
         assert_eq!(
             (cursor.lap, cursor.range, cursor.at),
             (Some(1), Some((660, 960)), 660)
         );
-        view.press(key(KeyCode::Esc), &report);
+        view.press(key(KeyCode::Esc));
         assert!(view.detail.as_ref().unwrap().cursor.span().is_none());
-        view.press(key(KeyCode::Esc), &report);
+        view.press(key(KeyCode::Esc));
         assert!(view.detail.is_none());
-        view.press(key(KeyCode::Enter), &report);
-        assert!(view.press(char_key('q'), &report) && view.detail.is_none());
-        assert!(!view.press(char_key('q'), &report));
+        view.press(key(KeyCode::Enter));
+        assert!(view.press(char_key('q')) && view.detail.is_none());
+        assert!(!view.press(char_key('q')));
     }
 }

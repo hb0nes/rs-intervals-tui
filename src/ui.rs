@@ -112,7 +112,7 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
     let inner = block.inner(area);
     block.render(area, buf);
     let compact = area.width < TABLE;
-    let widths = [6, 7, 6, 7, 7, 9, 9, 8, 15].map(Constraint::Length);
+    let widths = [7, 7, 6, 7, 7, 9, 9, 8, 15].map(Constraint::Length);
     let rows = report.weeks.iter().enumerate().map(|(i, week)| {
         let actual = &week.actual;
         let plan = &week.plan;
@@ -138,6 +138,8 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
             },
             week_label(week)
         );
+        // Unsent changes: `~`, where a space stands otherwise.
+        let label = label + if week.drafted { "~" } else { " " };
         let load = pair(actual, plan, |t| t.load);
         let km = pair(actual, plan, |t| t.km);
         let easy = pair(actual, plan, |t| t.easy);
@@ -155,13 +157,13 @@ fn overview(report: &Report, area: Rect, buf: &mut Buffer, day: Option<usize>) {
             ]);
             let lines = if row_height(area.width) == 3 {
                 vec![
-                    Line::raw(format!("{label}  load {load}  km {km}  fit/fat {fit}")),
+                    Line::raw(format!("{label} load {load}  km {km}  fit/fat {fit}")),
                     Line::from([intensity.to_vec(), vec![Span::raw("  "), form]].concat()),
                     shares,
                 ]
             } else {
                 vec![
-                    Line::raw(format!("{label} L {load}  km {km}")),
+                    Line::raw(format!("{label}L {load}  km {km}")),
                     Line::from(intensity.to_vec()),
                     shares,
                     Line::from(vec![Span::raw(format!("F/F {fit}  ")), form]),

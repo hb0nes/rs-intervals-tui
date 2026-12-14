@@ -12,6 +12,7 @@ use ratatui::{
 
 use crate::{
     data::{Day, Planned, Report, Run, Session, Totals},
+    draft::Mark,
     ui::{ACCENT, ACTUAL, EASY, EDGE, FATIGUE, HARD, MUTED, ORANGE, PLAN, TINT, ZONES, panel},
 };
 
@@ -191,6 +192,15 @@ pub(crate) fn status(
     day: &Day,
     (run, plan): (Option<usize>, Option<usize>),
 ) -> (String, Color) {
+    if let Some((text, color)) = plan.and_then(|p| match day.plans[p].mark {
+        Mark::None => None,
+        Mark::New => Some(("+ new", EASY)),
+        Mark::Changed => Some(("~ changed", ACCENT)),
+        Mark::Moved => Some(("↷ moved", PLAN)),
+        Mark::Deleted => Some(("- deleted", HARD)),
+    }) {
+        return (text.into(), color);
+    }
     match (run.map(|r| &day.runs[r]), plan) {
         (Some(run), Some(_)) if run.plan.is_some() => run
             .compliance
@@ -207,6 +217,23 @@ pub(crate) fn status(
         },
         (None, None) => (String::new(), MUTED),
     }
+}
+
+/// Puts a draft marker before a planned workout's time, taking the colour out of a deleted one.
+fn draft_mark(buf: &mut Buffer, mark: Mark, (x, y): (u16, u16), dim: Rect) {
+    let (symbol, color) = match mark {
+        Mark::None => return,
+        Mark::New => ("+", EASY),
+        Mark::Changed => ("~", ACCENT),
+        Mark::Moved => ("↷", PLAN),
+        Mark::Deleted => ("-", HARD),
+    };
+    if mark == Mark::Deleted {
+        buf.set_style(dim, EDGE);
+    }
+    buf[(x, y)]
+        .set_symbol(symbol)
+        .set_style(Style::new().fg(color).bold());
 }
 
 fn lines(day: &Day) -> u16 {
@@ -427,6 +454,7 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
                         .clamp(1, profile_w);
                     profile(buf, Rect::new(profile_x, y, width, 1), &session.profile);
                 }
+                let mark = pair.1.filter(|_| color == PLAN).map(|p| day.plans[p].mark);
                 let last = n + 1 == entries.len();
                 let status_w = if last {
                     status.chars().count() as u16 + 1
@@ -444,6 +472,8 @@ fn rows(report: &Report, inner: Rect, buf: &mut Buffer, week: usize, pick: Optio
                     run_line(run, style, text_w)
                 };
                 put(buf, detail_x, y, text_w, details);
+                let row = Rect::new(rail_x, y, inner.right() - rail_x, 1);
+                draft_mark(buf, mark.unwrap_or_default(), (time_x - 1, y), row);
                 if last {
                     put(
                         buf,
@@ -591,7 +621,9 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, pick: Optio
     let plan_area = Rect::new(area.x, area.y + 8, area.width, 5);
     match pair.0 {
         Some(r) => run_card(&day.runs[r], run_area, buf, is_selected),
-        None if pair.1.is_some() && report.today_index.is_some_and(|t| i <= t) => {
+        None if pair.1.is_some_and(|p| day.plans[p].mark != Mark::Deleted)
+            && report.today_index.is_some_and(|t| i <= t) =>
+        {
             let (hint, color) = if Some(i) == report.today_index {
                 ("not run yet", MUTED)
             } else {
@@ -608,6 +640,8 @@ fn day_card(report: &Report, i: usize, area: Rect, buf: &mut Buffer, pick: Optio
         let missed = pair.0.is_none() && report.today_index.is_some_and(|t| i < t);
         let copies = copies(day, pair.1);
         plan_card(&day.plans[p], &copies, plan_area, buf, missed);
+        let title = (plan_area.x + 1, plan_area.y);
+        draft_mark(buf, day.plans[p].mark, title, plan_area);
     }
     if pairs.len() > 1 {
         let bottom = if pair.1.is_some() {
@@ -765,10 +799,7 @@ fn week_card(report: &Report, week: usize, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        data::{Lap, Step},
-        ui::text,
-    };
+    use crate::{data::Lap, ui::text};
     use chrono::NaiveDate;
 
     pub(crate) fn session(name: &str, minutes: f64, km: f64, zones: &[(f64, u8)]) -> Session {
@@ -792,6 +823,7 @@ mod tests {
             gap: Some(1_000.0 / 375.0),
             cadence: Some(160.0),
             compliance,
+            event: None,
             plan,
             laps: vec![Lap {
                 work: true,
@@ -802,8 +834,8 @@ mod tests {
         };
         let plan = |s: Session, done| Planned {
             session: s,
-            steps: Vec::<Step>::new(),
             done,
+            ..Default::default()
         };
         let sub_t = [(10., 2), (10., 4), (3., 1), (10., 4), (13., 2)];
         report.calendar[8] = Day {
