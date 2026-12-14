@@ -137,20 +137,31 @@ impl Draft {
 
     /// After a refresh: a workout deleted here that is gone there too needs nothing more, and
     /// one whose creation went through while the answer got lost continues under its server id.
-    pub fn settle(&mut self, events: &[PlanEvent]) {
-        self.changes
-            .retain(|key, c| c.now.is_some() || events.iter().any(|e| e.key == *key));
+    pub fn settle(&mut self, events: &[PlanEvent], loaded: impl Fn(NaiveDate) -> bool) {
+        for changes in std::iter::once(&mut self.changes).chain(
+            self.undo
+                .iter_mut()
+                .chain(&mut self.redo)
+                .map(|s| &mut s.changes),
+        ) {
+            Self::reconcile(changes, events, &loaded);
+        }
+    }
+    fn reconcile(changes: &mut Changes, events: &[PlanEvent], loaded: &impl Fn(NaiveDate) -> bool) {
+        changes.retain(|key, c| {
+            c.now.is_some()
+                || c.base.as_ref().is_some_and(|e| !loaded(e.day()))
+                || events.iter().any(|e| e.key == *key)
+        });
         for event in events {
-            let made = event
-                .uid
-                .and_then(|id| self.changes.remove(&PlanKey::New(id)));
+            let made = event.uid.and_then(|id| changes.remove(&PlanKey::New(id)));
             if let Some(now) = made.and_then(|c| c.now).filter(|now| !now.same(event)) {
                 let now = Some(PlanEvent {
                     key: event.key,
                     ..now
                 });
                 let base = Some(event.clone());
-                self.changes.insert(event.key, Change { base, now });
+                changes.insert(event.key, Change { base, now });
             }
         }
     }
@@ -244,10 +255,31 @@ pub(crate) mod tests {
             uid: Some(id),
             ..event(9, 6, "Easy 50m")
         };
-        gone.settle(&[made]);
+        gone.settle(&[made], |_| true);
         assert!(gone.changes.is_empty(), "it was created after all");
     }
 
+    #[test]
+    fn refresh_reconciles_redo_and_preserves_out_of_window_deletes() {
+        let mut draft = Draft::default();
+        let uid = Uuid::new_v4();
+        let key = PlanKey::New(uid);
+        let mut copy = event(9, 6, "Easy");
+        copy.key = key;
+        draft.apply(AT, &[], [(key, Some(copy))]);
+        draft.undo();
+        let made = PlanEvent {
+            uid: Some(uid),
+            ..event(9, 6, "Easy")
+        };
+        draft.settle(std::slice::from_ref(&made), |_| true);
+        draft.redo();
+        assert!(draft.changes.is_empty());
+        let key = made.key;
+        draft.apply(AT, &[made], [(key, None)]);
+        draft.settle(&[], |_| false);
+        assert!(draft.changes.contains_key(&key));
+    }
     #[test]
     fn edits_undo_redo_and_cancel_out() {
         let events = [event(1, 4, "Easy 50m"), event(2, 5, "Sub-T 4x6m")];

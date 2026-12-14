@@ -427,6 +427,8 @@ impl Day {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default)]
+    pub athlete: String,
     pub weeks: Vec<Week>,
     pub days: Vec<Option<Condition>>,
     pub current: Option<usize>,
@@ -566,6 +568,8 @@ struct Wellness {
 
 #[derive(Deserialize)]
 struct Athlete {
+    #[serde(default)]
+    id: String,
     #[serde(rename = "sportSettings", default)]
     sports: Vec<Sport>,
 }
@@ -603,6 +607,7 @@ impl Report {
             index?.checked_sub(start).filter(|&i| i < len)
         }
         Self {
+            athlete: self.athlete.clone(),
             weeks: self.weeks[start..start + len].to_vec(),
             days: self.days[7 * start..7 * (start + len)].to_vec(),
             current: rebase(self.current, start, len),
@@ -624,6 +629,7 @@ impl Report {
         let last = first + Days::new(report.days.len() as u64 - 1);
         let dates = format!("oldest={first}&newest={last}");
         let athlete: Athlete = api.get("athlete/0")?;
+        report.athlete = athlete.id;
         if let Some(run) = athlete
             .sports
             .into_iter()
@@ -660,6 +666,7 @@ impl Report {
     pub fn empty(today: NaiveDate, n: usize) -> Self {
         let first = today - Days::new(today.weekday().num_days_from_monday() as u64 + 7 * n as u64);
         Self {
+            athlete: String::new(),
             current: Some(n),
             today_index: Some(7 * n + today.weekday().num_days_from_monday() as usize),
             weeks: (0..2 * n + 1)

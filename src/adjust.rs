@@ -16,7 +16,10 @@ pub fn scale(event: &PlanEvent, percent: u32, shorter: bool, zones: &Zones) -> P
         let block = script.blocks[b].clone();
         let repeat = has_work(&block);
         if repeat && !shorter {
-            script.put_count(b, ((block.count() * percent + 50) / 100).max(1));
+            script.put_count(
+                b,
+                ((block.count() * percent + 50) / 100).clamp(1, crate::script::MAX_REPS),
+            );
         }
         for piece in &block.steps {
             let size = match piece.role {
@@ -65,7 +68,7 @@ pub fn progress(event: &PlanEvent, notches: i32, zones: &Zones) -> PlanEvent {
             }
         } else if work.clone().all(short) {
             let n = block.count().saturating_add_signed(notches);
-            script.put_count(b, n.max(1));
+            script.put_count(b, n.clamp(1, crate::script::MAX_REPS));
         } else {
             for piece in work {
                 script.put_size(piece, piece.size.plus(notches, 60, 500.0));

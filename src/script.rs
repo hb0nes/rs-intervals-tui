@@ -1,6 +1,7 @@
 //! The text form of a workout: steps and repeats in Intervals.icu's own notation.
 
 use std::ops::Range;
+pub const MAX_REPS: u32 = 99;
 
 use crate::data::{RawStep, Target};
 
@@ -108,7 +109,11 @@ impl Script {
                 };
                 if block.reps.is_none() {
                     block.reps = words(line).find_map(|(at, word)| {
-                        let n = word.strip_suffix('x')?.parse().ok().filter(|&n| n > 0)?;
+                        let n = word
+                            .strip_suffix('x')?
+                            .parse()
+                            .ok()
+                            .filter(|n| (1..=MAX_REPS).contains(n))?;
                         Some((i, at..at + word.len() - 1, n))
                     });
                 }
@@ -209,9 +214,39 @@ impl Script {
     /// The first line that can't be read, leaving out those that were already in `before`.
     pub fn problem(&self, before: &str) -> Option<(usize, String)> {
         self.lines.iter().enumerate().find_map(|(i, line)| {
-            let known = !is_step(line) || before.split('\n').any(|b| b == line);
-            let problem = piece(i, line).err().filter(|_| !known)?;
-            Some((i, problem))
+            if before.split('\n').any(|b| b == line) {
+                return None;
+            }
+            if !is_step(line) {
+                for (_, word) in words(line) {
+                    if let Some(n) = word.strip_suffix('x')
+                        && n.starts_with(|c: char| c.is_ascii_digit())
+                        && !n.parse::<u32>().is_ok_and(|n| (1..=MAX_REPS).contains(&n))
+                    {
+                        return Some((i, "Repeat count must be 1 to 99".into()));
+                    }
+                }
+                return None;
+            }
+            let parsed = match piece(i, line) {
+                Ok(p) => p,
+                Err(e) => return Some((i, e)),
+            };
+            let mut previous = "";
+            for (_, word) in words(&line[parsed.size_at.end..]) {
+                if ((word.contains('%')
+                    || word.contains(':')
+                    || word.starts_with(['z', 'Z'])
+                        && word.len() > 1
+                        && word.as_bytes()[1].is_ascii_digit())
+                    && target(word).is_none())
+                    || (word.eq_ignore_ascii_case("pace") && target(previous).is_none())
+                {
+                    return Some((i, format!("Invalid target near {word}")));
+                }
+                previous = word;
+            }
+            None
         })
     }
 }
@@ -319,7 +354,10 @@ pub fn size(word: &str) -> Option<Size> {
     let distance = |unit: &str, meters: f64| {
         let number = word.strip_suffix(unit)?;
         let plain = number.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-        let n: f64 = number.parse().ok().filter(|_| plain)?;
+        let n: f64 = number
+            .parse()
+            .ok()
+            .filter(|n: &f64| plain && (n * meters).is_finite())?;
         (n > 0.0).then_some(Size::Meters(n * meters))
     };
     if let Some(size) = distance("km", 1_000.0)
@@ -390,17 +428,23 @@ pub fn target(word: &str) -> Option<Target> {
         s.parse::<f64>().ok().filter(|_| plain)
     };
     if let Some(body) = word.strip_suffix('%') {
-        return build("%", body, &|s| number(s.trim_end_matches('%')));
+        return build("%", body, &|s| {
+            number(s.strip_suffix('%').unwrap_or(s))
+                .filter(|n| n.is_finite() && *n > 0.0 && *n <= 200.0)
+        });
     }
     for (suffix, units) in [("/km", "secs/km"), ("/mi", "secs/mi")] {
         if let Some(body) = word.strip_suffix(suffix) {
             return build(units, body, &|s| {
                 let (m, s) = s.split_once(':')?;
-                Some(number(m)? * 60.0 + number(s)?).filter(|&secs| secs > 0.0)
+                Some(number(m)? * 60.0 + number(s).filter(|n| *n < 60.)?)
+                    .filter(|&secs| secs.is_finite() && secs > 0.0)
             });
         }
     }
-    let zone = |s: &str| number(s.trim_start_matches('z')).filter(|z| (1.0..=7.0).contains(z));
+    let zone = |s: &str| {
+        number(s.trim_start_matches('z')).filter(|z| z.fract() == 0. && (1.0..=7.0).contains(z))
+    };
     word.starts_with('z')
         .then(|| build("zone", &word, &zone))
         .flatten()
@@ -633,6 +677,19 @@ pub(crate) mod tests {
         assert_eq!(roles(bare), [Warmup, Steady, Work, Rest]);
     }
 
+    #[test]
+    fn invalid_targets_and_repeats_are_reported() {
+        for text in [
+            "- 10m 5:99/km",
+            "- 10m z9 Pace",
+            "- 10m 0% Pace",
+            "- 10m 72-xx% Pace",
+            "100x\n- 10m",
+            "0x\n- 10m",
+        ] {
+            assert!(Script::parse(text).problem("").is_some(), "{text}");
+        }
+    }
     #[test]
     fn unreadable_lines_are_named_unless_they_were_there_before() {
         let problem = |text: &str| Script::parse(text).problem("- stretch");

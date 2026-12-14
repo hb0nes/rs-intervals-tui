@@ -400,11 +400,22 @@ impl View {
     /// Takes in a refreshed report. The draft stays on top of it, and the view on the same
     /// dates when the report starts later, as it does once a new week begins.
     fn replace(&mut self, fresh: Report) {
+        let picked = |day: usize, pair: usize| {
+            let d = &self.report.calendar[day];
+            let (r, p) = *d.pairs().get(pair)?;
+            Some((
+                r.map(|i| d.runs[i].session.id.clone()),
+                p.map(|i| d.plans[i].key),
+            ))
+        };
+        let selected = picked(self.day, self.pair);
+        let opened = self.detail.as_ref().and_then(|d| picked(d.day, d.pair));
         let shift = (fresh.weeks[0].start - self.base.weeks[0].start).num_days();
         if shift != 0 {
             self.selection = None;
         }
-        self.draft.settle(&fresh.events);
+        self.draft
+            .settle(&fresh.events, |date| fresh.day_index(date).is_some());
         self.report = fresh.drafted(&self.draft.changes);
         self.base = fresh;
         let days = self.report.days.len();
@@ -424,6 +435,25 @@ impl View {
         if let Some(zoom) = &mut self.zoom {
             let start = zoom.start as i64 - shift / 7;
             zoom.start = start.clamp(0, (self.report.weeks.len() - zoom.len) as i64) as usize;
+        }
+        let find = |day: usize, sel: Option<(Option<String>, Option<crate::workout::PlanKey>)>| {
+            let (run, key) = sel?;
+            let d = &self.report.calendar[day];
+            d.pairs().iter().position(|&(r, p)| {
+                if let Some(id) = &run {
+                    r.is_some_and(|i| d.runs[i].session.id == *id)
+                } else {
+                    p.is_some_and(|i| Some(d.plans[i].key) == key)
+                }
+            })
+        };
+        if let Some(i) = find(self.day, selected) {
+            self.pair = i;
+        }
+        if let Some(d) = &mut self.detail
+            && let Some(i) = find(d.day, opened)
+        {
+            d.pair = i;
         }
         self.clamp();
     }
@@ -704,6 +734,26 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
         let mut terminal = ratatui::try_init()?;
         let api = Arc::new(api);
         let mut view = View::new(report, Settings::load());
+        let mut checkpoint = match journal::path()
+            .ok_or_else(|| io::Error::other("no state folder"))
+            .and_then(|p| {
+                crate::recovery::Checkpoint::open(p.parent().unwrap().into(), &view.base.athlete)
+            }) {
+            Ok((file, changes)) => {
+                view.draft.changes = changes;
+                view.draft.settle(&view.base.events, |date| {
+                    view.base.day_index(date).is_some()
+                });
+                if !view.draft.changes.is_empty() {
+                    view.mode = Mode::Recover;
+                }
+                Some(file)
+            }
+            Err(e) => {
+                view.notice = Some(format!("Draft recovery unavailable · {e}"));
+                None
+            }
+        };
         let mut streams: HashMap<String, Load> = HashMap::new();
         let (sender, receiver) = mpsc::channel();
         let mut dirty = true;
@@ -749,12 +799,21 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     Message::Saved(result) => view.saved(result),
                     Message::Sent(sent) => {
                         if !view.sent(sent) {
+                            if let Some(file) = &mut checkpoint {
+                                file.store(&view.draft.changes)?;
+                            }
                             return Ok(());
                         }
                     }
                 }
             }
             if dirty {
+                if let Some(file) = &mut checkpoint
+                    && !matches!(view.mode, Mode::Recover)
+                    && let Err(e) = file.store(&view.draft.changes)
+                {
+                    view.notice = Some(format!("Draft checkpoint failed · {e}"));
+                }
                 terminal.draw(|frame| view.draw(frame, &streams, color))?;
                 dirty = false;
             }
@@ -766,6 +825,11 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     let opening = view.detail.is_none();
                     let before = view.settings;
                     if !view.press(key) {
+                        if !matches!(view.mode, Mode::Recover)
+                            && let Some(file) = &mut checkpoint
+                        {
+                            file.store(&Default::default())?;
+                        }
                         break;
                     }
                     if view.settings != before {
@@ -1696,5 +1760,30 @@ mod tests {
         v.checked(Ok(Conflicts::new()));
         v.press(key(KeyCode::Enter));
         assert!(v.sent(sent(&v, None, 0)), "quit despite missing result");
+    }
+    #[test]
+    fn refresh_tracks_selected_plan_after_reordering() {
+        let mut v = drafting();
+        type_keys(&mut v, "j");
+        let desired = v.targets().0;
+        let mut fresh = v.base.clone();
+        fresh
+            .events
+            .insert(0, crate::draft::tests::event(0, 4, "Extra"));
+        v.replace(fresh);
+        assert_eq!(v.targets().0, desired);
+    }
+    #[test]
+    fn step_editor_local_undo_redo() {
+        let mut v = big_week();
+        type_keys(&mut v, "\nle+");
+        let old = draw(&v);
+        type_keys(&mut v, "d");
+        let deleted = draw(&v);
+        assert_ne!(old, deleted);
+        type_keys(&mut v, "u");
+        assert_eq!(draw(&v), old);
+        v.press(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(draw(&v), deleted);
     }
 }

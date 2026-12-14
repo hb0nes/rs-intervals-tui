@@ -13,6 +13,7 @@ mod library;
 mod operations;
 mod palette;
 mod planner;
+mod recovery;
 mod script;
 mod settings;
 mod sheet;

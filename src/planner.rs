@@ -33,6 +33,7 @@ pub enum Mode {
     Normal,
     /// Quitting waits for a decision about unsent changes.
     Quit,
+    Recover,
     Command(Palette),
     Rename(Box<PlanEvent>, Input),
     Propose(Proposal),
@@ -233,6 +234,31 @@ impl View {
         let stop = control && key.code == KeyCode::Char('c');
         match &mut self.mode {
             Mode::Normal => {}
+            Mode::Recover => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return false,
+                KeyCode::Char('d') if !control => {
+                    self.draft = Default::default();
+                    self.mode = Mode::Normal;
+                    self.redraft();
+                }
+                KeyCode::Char('r') | KeyCode::Enter => {
+                    self.mode = Mode::Normal;
+                    self.redraft();
+                    if let Some(date) = self
+                        .draft
+                        .changes
+                        .values()
+                        .filter_map(|c| c.shown().map(PlanEvent::day))
+                        .min()
+                        && let Some(day) = self.report.day_index(date)
+                    {
+                        self.go(day);
+                        self.show();
+                    }
+                    self.notice = Some("Draft recovered · W review".into());
+                }
+                _ => {}
+            },
             Mode::Quit => match key.code {
                 KeyCode::Char('d') if !control => return false,
                 _ if stop => self.mode = Mode::Normal,
@@ -960,6 +986,14 @@ impl View {
         let changes = self.draft.changes.len();
         let bold = |text: String| Span::styled(text, Style::new().fg(ORANGE).bold());
         let mut lines = Vec::new();
+        if matches!(self.mode, Mode::Recover) {
+            return (
+                vec![Line::from(bold(format!(
+                    " Recover draft ({changes} unsent) · r restore · d discard · q leave saved"
+                )))],
+                false,
+            );
+        }
         if changes > 0 && !matches!(self.mode, Mode::Quit) {
             lines.push(Line::from(vec![
                 bold(" DRAFT ".into()),

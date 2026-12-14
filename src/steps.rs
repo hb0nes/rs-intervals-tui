@@ -30,7 +30,16 @@ const NO_PACE: &str = "No pace to adjust · i types one · E edits the text";
 
 /// A workout being edited. Every change goes into its text, so what the table doesn't show
 /// stays as it is.
+#[derive(Clone)]
+struct State {
+    event: PlanEvent,
+    origin: (String, Script),
+    at: usize,
+    pace: bool,
+}
 pub struct Editor {
+    undo: Vec<State>,
+    redo: Vec<State>,
     /// As opened, and as the edits leave it.
     base: PlanEvent,
     pub event: PlanEvent,
@@ -74,6 +83,8 @@ impl Editor {
     pub fn new(event: PlanEvent, from: At, fresh: bool) -> Option<Self> {
         let script = Script::parse(&event.description);
         let mut editor = Self {
+            undo: vec![],
+            redo: vec![],
             base: event.clone(),
             origin: (event.name.clone(), script.clone()),
             event,
@@ -94,7 +105,18 @@ impl Editor {
     /// Goes on with the workout as it was edited as text meanwhile.
     pub fn resume(self, event: PlanEvent) -> Option<Self> {
         let base = self.base;
-        Self::new(event, self.from, self.fresh).map(|editor| Self { base, ..editor })
+        let mut undo = self.undo;
+        undo.push(State {
+            event: self.event,
+            origin: self.origin,
+            at: self.at,
+            pace: self.pace,
+        });
+        Self::new(event, self.from, self.fresh).map(|editor| Self {
+            base,
+            undo,
+            ..editor
+        })
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -114,7 +136,59 @@ impl Editor {
         &self.script.blocks[block].steps[step]
     }
 
+    fn snapshot(&self) -> State {
+        State {
+            event: self.event.clone(),
+            origin: self.origin.clone(),
+            at: self.at,
+            pace: self.pace,
+        }
+    }
+    fn restore(&mut self, state: State) {
+        self.event = state.event;
+        self.script = Script::parse(&self.event.description);
+        self.origin = state.origin;
+        self.at = state.at;
+        self.pace = state.pace;
+    }
     pub fn press(&mut self, key: KeyEvent, zones: &Zones) -> Pressed {
+        let before = self.snapshot();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.typing.is_none()
+            && matches!(
+                (ctrl, key.code),
+                (false, KeyCode::Char('u')) | (true, KeyCode::Char('r'))
+            )
+        {
+            let (from, to) = if ctrl {
+                (&mut self.redo, &mut self.undo)
+            } else {
+                (&mut self.undo, &mut self.redo)
+            };
+            if let Some(state) = from.pop() {
+                to.push(before);
+                self.restore(state);
+                self.notice = None;
+            } else {
+                self.notice = Some(
+                    if ctrl {
+                        "Nothing to redo"
+                    } else {
+                        "Nothing to undo"
+                    }
+                    .into(),
+                );
+            }
+            return Pressed::Stay;
+        }
+        let result = self.input(key, zones);
+        if !before.event.same(&self.event) {
+            self.undo.push(before);
+            self.redo.clear();
+        }
+        result
+    }
+    fn input(&mut self, key: KeyEvent, zones: &Zones) -> Pressed {
         self.notice = None;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let stop = control && key.code == KeyCode::Char('c');
@@ -194,7 +268,8 @@ impl Editor {
         match self.row() {
             Row::Reps(b) => {
                 let n = self.script.blocks[b].count().saturating_add_signed(by);
-                self.script.put_count(b, n.max(1));
+                self.script
+                    .put_count(b, n.clamp(1, crate::script::MAX_REPS));
             }
             Row::Step(b, s) => {
                 let piece = self.piece(b, s).clone();
@@ -223,7 +298,7 @@ impl Editor {
         }
         let problem = match self.row() {
             Row::Reps(b) => match text.trim_end_matches('x').parse::<u32>() {
-                Ok(n) if (1..=99).contains(&n) => {
+                Ok(n) if (1..=crate::script::MAX_REPS).contains(&n) => {
                     self.script.put_count(b, n);
                     return true;
                 }
