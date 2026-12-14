@@ -240,7 +240,8 @@ impl Script {
                         && word.len() > 1
                         && word.as_bytes()[1].is_ascii_digit())
                     && target(word).is_none())
-                    || (word.eq_ignore_ascii_case("pace") && target(previous).is_none())
+                    || (matches!(word.to_ascii_lowercase().as_str(), "pace" | "hr" | "lthr")
+                        && target(previous).is_none())
                 {
                     return Some((i, format!("Invalid target near {word}")));
                 }
@@ -358,7 +359,7 @@ pub fn size(word: &str) -> Option<Size> {
             .parse()
             .ok()
             .filter(|n: &f64| plain && (n * meters).is_finite())?;
-        (n > 0.0).then_some(Size::Meters(n * meters))
+        (n * meters >= 1.0).then_some(Size::Meters(n * meters))
     };
     if let Some(size) = distance("km", 1_000.0)
         .or_else(|| distance("mtr", 1.0))
@@ -416,6 +417,9 @@ pub fn target(word: &str) -> Option<Target> {
             Some(end) => Some(end?),
             None => None,
         };
+        if second.is_some_and(|last| last < first) && matches!(units, "zone" | "%") {
+            return None;
+        }
         Some(Target {
             units: units.into(),
             value: second.is_none().then_some(first),
@@ -428,6 +432,9 @@ pub fn target(word: &str) -> Option<Target> {
         s.parse::<f64>().ok().filter(|_| plain)
     };
     if let Some(body) = word.strip_suffix('%') {
+        if body.ends_with('%') {
+            return None;
+        }
         return build("%", body, &|s| {
             number(s.strip_suffix('%').unwrap_or(s))
                 .filter(|n| n.is_finite() && *n > 0.0 && *n <= 200.0)
@@ -443,7 +450,8 @@ pub fn target(word: &str) -> Option<Target> {
         }
     }
     let zone = |s: &str| {
-        number(s.trim_start_matches('z')).filter(|z| z.fract() == 0. && (1.0..=7.0).contains(z))
+        number(s.strip_prefix('z').unwrap_or(s))
+            .filter(|z| z.fract() == 0. && (1.0..=7.0).contains(z))
     };
     word.starts_with('z')
         .then(|| build("zone", &word, &zone))
@@ -681,6 +689,11 @@ pub(crate) mod tests {
     fn invalid_targets_and_repeats_are_reported() {
         for text in [
             "- 10m 5:99/km",
+            "- 10m 70%% Pace",
+            "- 10m zz2 Pace",
+            "- 10m 101-96% Pace",
+            "- 10m z4-z2 Pace",
+            "- 0.01mtr 80% Pace",
             "- 10m z9 Pace",
             "- 10m 0% Pace",
             "- 10m 72-xx% Pace",

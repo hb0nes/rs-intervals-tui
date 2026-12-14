@@ -839,9 +839,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                             view.refresh = Refresh::Requested;
                             continue;
                         }
-                        if view.refresh == Refresh::Running {
-                            view.refresh = Refresh::Idle;
-                        }
+                        view.refresh = Refresh::Idle;
                         view.replace(fresh);
                         view.fetch = Refresh::Requested;
                         streams.clear();
@@ -1690,6 +1688,18 @@ mod tests {
     }
 
     #[test]
+    fn visual_mode_and_help_leave_selection_intact() {
+        let mut v = big_week();
+        type_keys(&mut v, "\nvll?undo");
+        assert!(v.help.is_some());
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+        assert!(screen(&t).contains("Ctrl-R"));
+        type_keys(&mut v, "\x1b");
+        assert!(v.help.is_none());
+        assert_eq!(v.span(), (42, 44));
+    }
+    #[test]
     fn review_expands_steps_and_folds_weeks() {
         let mut v = big_week();
         type_keys(&mut v, "\nle+\nW ");
@@ -1851,7 +1861,7 @@ mod tests {
         assert!(!view.press(char_key('q')));
     }
     #[test]
-    fn audit_typo() {
+    fn transposed_write_quit_cannot_discard_the_draft() {
         let mut v = drafting();
         type_keys(&mut v, "jd:qw");
 
@@ -1861,7 +1871,7 @@ mod tests {
         );
     }
     #[test]
-    fn audit_paired() {
+    fn cannot_force_delete_a_newly_paired_workout() {
         let mut v = drafting();
         type_keys(&mut v, "jdW");
         v.job.take();
@@ -1875,7 +1885,7 @@ mod tests {
         );
     }
     #[test]
-    fn audit_late() {
+    fn previous_review_cannot_authorize_new_deletions() {
         let mut v = drafting();
         type_keys(&mut v, "jdW");
         let first = v.job.take();
@@ -1893,7 +1903,7 @@ mod tests {
         }
     }
     #[test]
-    fn audit_wq() {
+    fn write_quit_waits_for_every_confirmation() {
         let mut v = drafting();
         type_keys(&mut v, "yp:wq\n");
         v.checked(Ok(Conflicts::new()));

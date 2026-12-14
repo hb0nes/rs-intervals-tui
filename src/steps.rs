@@ -499,7 +499,11 @@ impl Editor {
                     self.script.put_size(&piece, size);
                 } else if let Some(pace) = piece.pace() {
                     let pace = show_target(&shifted(pace, f64::from(by)));
-                    self.script.put_pace(&piece, &pace);
+                    if target(&pace).is_some() {
+                        self.script.put_pace(&piece, &pace);
+                    } else {
+                        self.notice = Some("Target limit reached".into());
+                    }
                 } else {
                     self.notice = Some(NO_PACE.into());
                 }
@@ -518,7 +522,7 @@ impl Editor {
             return true;
         }
         let problem = match self.row() {
-            Row::Reps(b) => match text.trim_end_matches('x').parse::<u32>() {
+            Row::Reps(b) => match text.strip_suffix('x').unwrap_or(text).parse::<u32>() {
                 Ok(n) if (1..=crate::script::MAX_REPS).contains(&n) => {
                     self.script.put_count(b, n);
                     return true;
@@ -916,6 +920,17 @@ mod tests {
         assert_eq!(e.event.description, "- 45m 70-75% Pace 71% HR");
     }
 
+    #[test]
+    fn repeat_limit_is_shared_by_typing_and_adjustments() {
+        let mut low = editor("Recovery", "- 1m 10-11% Pace");
+        press(&mut low, "l--");
+        assert_eq!(low.event.description, "- 1m 10-10% Pace");
+        let mut e = editor("Set", "99x\n- 1m 90% Pace");
+        press(&mut e, "+");
+        assert_eq!(e.script.blocks[0].count(), 99);
+        press(&mut e, "i<<100\n");
+        assert!(e.typing.is_some());
+    }
     #[test]
     fn blocks_and_numeric_edits() {
         let mut e = editor("Easy", STEADY);

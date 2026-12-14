@@ -194,11 +194,18 @@ impl Api {
             return Ok(None);
         };
         let path = format!("athlete/0/events/{id}");
-        let (status, _) = self.call("GET", &path, None)?;
+        let (status, body) = self.call("GET", &path, None)?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        zones.plan_event(&mut self.get(&path)?).map(Some)
+        ensure!(
+            status.is_success(),
+            "Unable to check workout {id} ({status})"
+        );
+        let mut raw: Workout = serde_json::from_slice(&body)?;
+        let event = zones.plan_event(&mut raw)?;
+        ensure!(event.key == key, "Unexpected workout in conflict check");
+        Ok(Some(event))
     }
 
     pub fn send_checked(
@@ -601,7 +608,50 @@ pub(crate) mod tests {
         assert!(found[&PlanKey::Sent(2)].is_none());
     }
     #[test]
-    fn audit_missing() {
+    fn final_check_stops_writes_if_a_run_was_paired_after_review() {
+        let (mut changes, _) = changes();
+        changes.retain(|k, _| *k == PlanKey::Sent(1));
+        let (api, log) = stub(|_, _| {
+            let mut event = raw(1, 4, "Easy", "a");
+            event["paired_activity_id"] = json!("i99");
+            (200, json!([event]))
+        });
+        let out = api.send_checked(&changes, &Zones::default(), |_| {});
+        assert!(out.error.is_some() && out.sent.is_empty());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn partial_creation_never_reaches_update_or_delete() {
+        let (mut changes, id) = changes();
+        let extra = PlanKey::New(Uuid::new_v4());
+        changes.insert(
+            extra,
+            Change {
+                base: None,
+                now: Some(event(0, 8, "Second")),
+            },
+        );
+        let (api, log) = stub(move |_, _| {
+            let mut e = raw(30, 7, "Copy", "b");
+            e["external_id"] = json!(id);
+            (200, json!([e]))
+        });
+        let out = api.send(&changes, &Zones::default(), |_| {});
+        assert_eq!(out.sent.len(), 1);
+        assert_eq!(out.sent[0].0, PlanKey::New(id));
+        assert!(out.error.is_some());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn deletion_acknowledgement_must_cover_the_batch() {
+        let (mut changes, _) = changes();
+        changes.retain(|k, _| *k == PlanKey::Sent(1));
+        let (api, _) = stub(|_, _| (200, json!({"eventsDeleted":0})));
+        let out = api.send(&changes, &Zones::default(), |_| {});
+        assert!(out.error.is_some() && out.sent.is_empty());
+    }
+    #[test]
+    fn empty_creation_response_keeps_the_draft() {
         let (api, _) = stub(|_, _| (200, json!([])));
         let (mut c, _) = changes();
         c.retain(|k, _| matches!(k, PlanKey::New(_)));
