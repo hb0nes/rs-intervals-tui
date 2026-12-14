@@ -1,0 +1,263 @@
+//! The `:` line: vim's commands, and every operation by name.
+
+use nucleo_matcher::{
+    Config, Matcher,
+    pattern::{CaseMatching, Normalization, Pattern},
+};
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
+};
+use tui_input::Input;
+
+use crate::{
+    planner::{field, type_into},
+    sheet,
+    ui::{MUTED, ORANGE, TINT},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    New,
+    Steps,
+    Text,
+    Rename,
+    Scale,
+    Progress,
+    Swap,
+    CopyTo,
+    Move,
+    Delete,
+    Send,
+    SendQuit,
+    Revert,
+    Quit,
+    QuitNow,
+}
+
+/// Where an operation means something.
+#[derive(Clone, Copy, PartialEq)]
+enum Needs {
+    Nothing,
+    /// The overview or the Days panel.
+    Plan,
+    /// The Days panel, where the cursor is on one workout.
+    Workout,
+}
+
+struct Operation {
+    name: &'static str,
+    keys: &'static str,
+    needs: Needs,
+    action: Action,
+}
+
+const fn op(name: &'static str, keys: &'static str, needs: Needs, action: Action) -> Operation {
+    Operation {
+        name,
+        keys,
+        needs,
+        action,
+    }
+}
+
+const OPERATIONS: [Operation; 15] = [
+    op("new workout", "o", Needs::Workout, Action::New),
+    op("edit steps", "e", Needs::Workout, Action::Steps),
+    op("edit as text", "E", Needs::Workout, Action::Text),
+    op("rename", "", Needs::Workout, Action::Rename),
+    op("scale", "< >", Needs::Plan, Action::Scale),
+    op("progress", "", Needs::Plan, Action::Progress),
+    op("swap with week", "", Needs::Plan, Action::Swap),
+    op("copy to week", "", Needs::Plan, Action::CopyTo),
+    op("move", "m", Needs::Plan, Action::Move),
+    op("delete", "d", Needs::Plan, Action::Delete),
+    op(
+        "send to Intervals.icu",
+        ":w  W",
+        Needs::Nothing,
+        Action::Send,
+    ),
+    op("send and quit", ":wq", Needs::Nothing, Action::SendQuit),
+    op(
+        "revert an earlier send",
+        ":revert",
+        Needs::Nothing,
+        Action::Revert,
+    ),
+    op("quit", ":q", Needs::Nothing, Action::Quit),
+    op(
+        "quit without sending",
+        ":q!",
+        Needs::Nothing,
+        Action::QuitNow,
+    ),
+];
+
+pub struct Palette {
+    input: Input,
+    /// Which of the matches is picked, once one is.
+    at: Option<usize>,
+    list: Vec<&'static Operation>,
+}
+
+pub enum Pressed {
+    Stay,
+    Close,
+    Run(Action),
+    Unknown(String),
+}
+
+impl Palette {
+    /// `days` is for a cursor on one workout, `plan` for one on a week or a workout.
+    pub fn new(days: bool, plan: bool) -> Self {
+        let fits = |o: &&'static Operation| match o.needs {
+            Needs::Nothing => true,
+            Needs::Plan => plan,
+            Needs::Workout => days,
+        };
+        Self {
+            input: Input::default(),
+            at: None,
+            list: OPERATIONS.iter().filter(fits).collect(),
+        }
+    }
+
+    fn matches(&self) -> Vec<&'static Operation> {
+        let text = self.input.value().trim();
+        if text.is_empty() {
+            return self.list.clone();
+        }
+        let pattern = Pattern::parse(text, CaseMatching::Ignore, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let found = pattern.match_list(self.list.iter().map(|o| o.name), &mut matcher);
+        let named = |name: &str| self.list.iter().copied().find(|o| o.name == name);
+        found.into_iter().filter_map(|(n, _)| named(n)).collect()
+    }
+
+    pub fn press(&mut self, key: KeyEvent) -> Pressed {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let matches = self.matches();
+        let last = matches.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => return Pressed::Close,
+            KeyCode::Char('c') if control => return Pressed::Close,
+            KeyCode::Backspace if self.input.value().is_empty() => return Pressed::Close,
+            KeyCode::Enter => return self.enter(&matches),
+            KeyCode::Down | KeyCode::Tab => self.step(true, last),
+            KeyCode::Up | KeyCode::BackTab => self.step(false, last),
+            KeyCode::Char(c @ ('n' | 'p')) if control => self.step(c == 'n', last),
+            _ => {
+                type_into(&mut self.input, key);
+                let some = !self.input.value().trim().is_empty() && !self.matches().is_empty();
+                self.at = some.then_some(0);
+            }
+        }
+        Pressed::Stay
+    }
+
+    fn step(&mut self, down: bool, last: usize) {
+        self.at = Some(match self.at {
+            None if down => 0,
+            None => last,
+            Some(at) if down => (at + 1).min(last),
+            Some(at) => at.saturating_sub(1),
+        });
+    }
+
+    fn enter(&self, matches: &[&'static Operation]) -> Pressed {
+        let text = self.input.value().trim();
+        match text {
+            "w" => return Pressed::Run(Action::Send),
+            "wq" | "x" => return Pressed::Run(Action::SendQuit),
+            "q" => return Pressed::Run(Action::Quit),
+            "q!" => return Pressed::Run(Action::QuitNow),
+            _ => {}
+        }
+        match self.at.and_then(|at| matches.get(at)) {
+            Some(operation) => Pressed::Run(operation.action),
+            None if text.is_empty() => Pressed::Close,
+            None => Pressed::Unknown(text.into()),
+        }
+    }
+
+    pub fn draw(&self, buf: &mut Buffer, area: Rect) {
+        let keys = "↑/↓ pick · Enter run · Esc back";
+        let matches = self.matches();
+        let height = self.list.len() as u16 + 4;
+        let inner = sheet::frame(buf, area, ("Command", keys), height);
+        let line = |y: u16| Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1);
+        if inner.height == 0 {
+            return;
+        }
+        let mut input = vec![Span::styled(":", Style::new().fg(ORANGE).bold())];
+        input.extend(field(&self.input));
+        Paragraph::new(Line::from(input)).render(line(inner.y), buf);
+        let room = usize::from(inner.height.saturating_sub(2));
+        let top = (self.at.unwrap_or(0) + 1).saturating_sub(room);
+        for (i, operation) in matches.iter().enumerate().skip(top).take(room) {
+            let place = line(inner.y + 2 + (i - top) as u16);
+            Paragraph::new(operation.name).render(place, buf);
+            let keys = Line::styled(operation.keys, MUTED).right_aligned();
+            Paragraph::new(keys).render(place, buf);
+            if self.at == Some(i) {
+                let whole = Rect::new(inner.x, place.y, inner.width, 1);
+                buf.set_style(whole, Style::new().bg(TINT).bold());
+            }
+        }
+        if matches.is_empty() && room > 0 {
+            let none = Line::styled("Nothing by that name", MUTED);
+            Paragraph::new(none).render(line(inner.y + 2), buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(days: bool, plan: bool, keys: &str) -> Result<Action, String> {
+        let mut palette = Palette::new(days, plan);
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\t' => KeyCode::Down,
+                c => KeyCode::Char(c),
+            };
+            match palette.press(KeyEvent::new(code, KeyModifiers::NONE)) {
+                Pressed::Run(action) => return Ok(action),
+                Pressed::Unknown(text) => return Err(text),
+                Pressed::Close => return Err("closed".into()),
+                Pressed::Stay => {}
+            }
+        }
+        Err("still open".into())
+    }
+
+    #[test]
+    fn commands_win_over_names_and_names_match_loosely() {
+        for (keys, action) in [
+            ("w\n", Action::Send),
+            ("q\n", Action::Quit),
+            ("q!\n", Action::QuitNow),
+            ("wq\n", Action::SendQuit),
+            ("x\n", Action::SendQuit),
+            ("sc\n", Action::Scale),
+            ("swap\n", Action::Swap),
+            ("cpwk\n", Action::CopyTo),
+            ("revert\n", Action::Revert),
+            ("text\n", Action::Text),
+            ("\t\t\n", Action::Steps),
+        ] {
+            assert_eq!(run(true, true, keys), Ok(action), "{keys}");
+        }
+        assert_eq!(run(true, true, "\n"), Err("closed".into()));
+        assert_eq!(run(true, true, "zzz\n"), Err("zzz".into()));
+        assert_eq!(run(false, true, "rename\n"), Err("rename".into()));
+        assert_eq!(run(false, false, "\t\n"), Ok(Action::Send));
+    }
+}

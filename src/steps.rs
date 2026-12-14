@@ -11,12 +11,13 @@ use ratatui::{
 use tui_input::Input;
 
 use crate::{
+    adjust::follow,
     data::{Target, Zones},
     days::{clock, profile},
     detail,
     draft::At,
     planner::{field, letter, type_into},
-    script::{Block, Piece, Role, Script, Size, show_size, show_target, size, target},
+    script::{Piece, Role, Script, Size, show_target, size, target},
     sheet,
     ui::{ACCENT, MUTED, ORANGE, PLAN, TINT},
     workout::PlanEvent,
@@ -460,99 +461,6 @@ fn shifted(pace: &Target, by: f64) -> Target {
     }
 }
 
-/// The name with the sizes in it as the steps have them now: "Sub-T 2x12m" follows its repeat,
-/// "Easy 45m" its step or its whole length. Sizes that never matched stay.
-pub fn follow(name: &str, old: &Script, new: &Script) -> String {
-    let mut name = name.to_string();
-    let (a, b) = (repeats(old), repeats(new));
-    if a.len() == b.len() {
-        for ((n, size), (n2, size2)) in a.into_iter().zip(b) {
-            STYLES.iter().any(|style| {
-                let sizes = style(size).zip(style(size2).or_else(|| STYLES[0](size2)));
-                sizes.is_some_and(|(old, new)| {
-                    swap(&mut name, &format!("{n}x{old}"), &format!("{n2}x{new}"))
-                })
-            });
-        }
-    }
-    let (a, b) = (steady(old), steady(new));
-    let mut sizes: Vec<(Size, Size)> = Vec::new();
-    if a.len() == b.len() {
-        sizes.extend(a.into_iter().zip(b));
-    }
-    sizes.extend(total(old).zip(total(new)));
-    for (a, b) in sizes {
-        // Without a count, a number alone says too little to be taken for minutes.
-        let found = STYLES[..4].iter().any(|style| {
-            let sizes = style(a).zip(style(b).or_else(|| STYLES[0](b)));
-            sizes.is_some_and(|(old, new)| swap(&mut name, &old, &new))
-        });
-        if found {
-            break;
-        }
-    }
-    name
-}
-
-/// Count and work size of every repeat.
-fn repeats(script: &Script) -> Vec<(u32, Size)> {
-    let work = |block: &Block| {
-        let step = block.steps.iter().find(|p| p.role == Role::Work)?;
-        Some((block.count(), step.size))
-    };
-    let blocks = script.blocks.iter().filter(|b| b.reps.is_some());
-    blocks.filter_map(work).collect()
-}
-
-fn steady(script: &Script) -> Vec<Size> {
-    let steps = script.blocks.iter().flat_map(|b| &b.steps);
-    let steady = steps.filter(|p| p.role == Role::Steady);
-    steady.map(|p| p.size).collect()
-}
-
-fn total(script: &Script) -> Option<Size> {
-    let mut secs = 0;
-    for block in &script.blocks {
-        for step in &block.steps {
-            match step.size {
-                Size::Secs(n) => secs += block.count() * n,
-                Size::Meters(_) => return None,
-            }
-        }
-    }
-    Some(Size::Secs(secs))
-}
-
-/// Ways a size is written in names: `70m`, `1h10m`, `70min`, `70'`, and `70` after a count.
-const STYLES: [fn(Size) -> Option<String>; 5] = [
-    |size| Some(minutes(size).map_or_else(|| show_size(size), |m| format!("{m}m"))),
-    |size| Some(show_size(size)),
-    |size| minutes(size).map(|m| format!("{m}min")),
-    |size| minutes(size).map(|m| format!("{m}'")),
-    |size| minutes(size).map(|m| m.to_string()),
-];
-
-fn minutes(size: Size) -> Option<u32> {
-    match size {
-        Size::Secs(secs) if secs % 60 == 0 => Some(secs / 60),
-        _ => None,
-    }
-}
-
-/// Replaces `old` where it stands as a word of its own. Returns whether it did.
-fn swap(name: &mut String, old: &str, new: &str) -> bool {
-    let part = |c: char| c.is_alphanumeric() || c == '.';
-    let found = name.match_indices(old).map(|(at, _)| at).find(|&at| {
-        let before = name[..at].chars().next_back();
-        let after = name[at + old.len()..].chars().next();
-        !before.is_some_and(part) && !after.is_some_and(part)
-    });
-    if let Some(at) = found {
-        name.replace_range(at..at + old.len(), new);
-    }
-    found.is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,30 +568,5 @@ mod tests {
         assert!(e.event.same(&e.base));
         press(&mut e, "kkkd");
         assert!(!e.event.description.contains("2x") && e.rows().len() == 2);
-    }
-
-    #[test]
-    fn names_follow_only_what_they_matched() {
-        let strides = |m, n| format!("- {m}m 70% Pace\n\n{n}x\n- 20s 110% Pace\n- 40s 50% Pace");
-        let sub = |n, m| format!("{n}x\n- {m}m 95% Pace\n- 1m 60% Pace");
-        let steady = |m| format!("- {m}m 70% Pace");
-        let two = |m| format!("- 40m 70% Pace\n- {m}m 80% Pace");
-        let cases = [
-            ("Sub-T 2x12", sub(2, 12), sub(3, 10), "Sub-T 3x10"),
-            ("5 x race", sub(2, 12), sub(3, 10), "5 x race"),
-            ("Long 1h30m", steady(90), steady(80), "Long 1h20m"),
-            (
-                "Easy 40m + 6x20s",
-                strides(40, 6),
-                strides(35, 4),
-                "Easy 35m + 4x20s",
-            ),
-            ("Run 145m", steady(45), steady(50), "Run 145m"),
-            ("Build 60min", two(20), two(25), "Build 65min"),
-        ];
-        for (name, old, new, want) in cases {
-            let (old, new) = (Script::parse(&old), Script::parse(&new));
-            assert_eq!(follow(name, &old, &new), want);
-        }
     }
 }

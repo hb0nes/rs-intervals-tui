@@ -107,14 +107,15 @@ enum Span { Days, Weeks(u16) }
 
 | File | Role |
 |---|---|
-| `src/workout.rs` (new) | Pure. A planned workout, scaling, progression |
+| `src/workout.rs` (new) | Pure. A planned workout and its file for the editor |
 | `src/script.rs` (new) | Pure. Workout text to steps and back |
 | `src/external.rs` (new) | Hands the terminal to `$EDITOR` and takes it back |
 | `src/planner.rs` (new) | The draft's keys and modes on the dashboard |
 | `src/draft.rs` (new) | Pure. Draft, undo, register, diff for the review, conflict merge |
 | `src/api.rs` (new) | All network access, and the only place that reads `INTERVALS_API_KEY` |
 | `src/journal.rs` (new) | Sent changes on disk |
-| `src/palette.rs`, `src/sheet.rs`, `src/steps.rs` (new) | Drawing and key handling for `:`, operation sheets and the step editor |
+| `src/adjust.rs` (new) | Pure. Scaling, progression and names that follow |
+| `src/palette.rs`, `src/operations.rs`, `src/sheet.rs`, `src/steps.rs` (new) | Drawing and key handling for `:`, operation sheets and the step editor |
 | `src/data.rs` | Report and derivation; loses `get` and `api_key` |
 | `src/interactive.rs` | Modes and the event loop; holds no date or load arithmetic |
 
@@ -297,8 +298,9 @@ Paces and rests stay. With `f` as the volume:
 | Warm-up | `round(min * f)`, not below 10 minutes, never longer than it was when `f` < 1 |
 | Cool-down | the same, not below 8 minutes |
 
-The sheet can switch from fewer reps to shorter reps: the count stays and each rep becomes
-`min * f`, to the nearest 30 seconds. It lists every workout as `old → new`, or `no change` where
+The sheet can switch from fewer reps to shorter reps, with `s` for one workout and `S` for all: the
+count stays and each rep becomes `min * f`, to the nearest 30 seconds. Nothing grows when scaling down or
+shrinks when scaling up. It lists every workout as `old → new`, or `no change` where
 rounding lands on the same workout (4x6 at 90%).
 
 Reference case: at 70%, the original week of 12-14 gives Recovery 15m, 2x8m, Easy 30m, 3x6m,
@@ -308,7 +310,7 @@ made by hand that day, and it is a test.
 ### Progress
 
 One notch per workout: reps of 4 minutes or less gain a rep, longer ones a minute each, easy runs 5
-minutes. Recovery runs stay. This is the pattern of the last weeks: 7x3 to 8x3, 4x5 to 4x6, 2x11 to 2x12.
+minutes. Where a workout has both, as with strides, the larger part grows. Recovery runs stay. This is the pattern of the last weeks: 7x3 to 8x3, 4x5 to 4x6, 2x11 to 2x12.
 Every line in the sheet can be adjusted or switched off before `Enter`.
 
 ## 9. Palette
@@ -344,7 +346,7 @@ Intervals.icu plans.
 | 3 | Select, yank, paste, move | done |
 | 4 | Workout text and `E` | done |
 | 5 | Step editor and new workouts | done |
-| 6 | Palette, scale, progress, swap | not started |
+| 6 | Palette, scale, progress, swap | done |
 | 7 | Library | not started |
 
 **0. Every workout visible and reachable.** Remove the dedup. The cursor becomes a day and a workout in

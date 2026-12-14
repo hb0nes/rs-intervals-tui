@@ -472,9 +472,9 @@ impl View {
             )
         } else {
             let keys = match self.focus {
-                0 => "j/k weeks · Enter days · y yank · d delete · p paste · V select",
+                0 => "j/k weeks · Enter days · y yank · d delete · p paste · < > scale · V select",
                 DAYS => {
-                    "hjkl workouts · H/L weeks · Enter open · o new · e edit · E as text · y yank · d delete · p paste · m move · v/V select"
+                    "hjkl workouts · H/L weeks · Enter open · o new · e edit · E as text · y yank · d delete · p paste · m move · < > scale · v/V select"
                 }
                 2 | 3 => "h/l weeks · Enter zoom",
                 _ => "h/l days · H/L weeks · Enter zoom",
@@ -1135,6 +1135,95 @@ mod tests {
         assert!(footer(&view).contains("locked · y still copies it"));
         type_keys(&mut view, "ylljp");
         assert!(plans(&view).contains(&(28, "Easy 50m".into())));
+    }
+
+    /// A view on the week of 2026-12-14 as it was before its deload, two weeks from now.
+    fn big_week() -> View {
+        let mut report = report();
+        report.zones.threshold = Some(3.125);
+        report.events = crate::adjust::tests::big_week();
+        let mut view = View::new(report.drafted(&Default::default()), Settings::default());
+        (view.focus, view.day) = (0, 42);
+        view
+    }
+
+    #[test]
+    fn scaling_a_week_previews_applies_and_repeats() {
+        let mut view = big_week();
+        let load = |view: &View, week: usize| view.report.weeks[week].plan.load;
+        assert_eq!(load(&view, 6), 328.0);
+        type_keys(&mut view, "V<<<");
+        assert_eq!(load(&view, 6), 236.0, "previewed behind the sheet");
+        assert!(view.draft.changes.is_empty());
+        type_keys(&mut view, "jj ");
+        assert_eq!(load(&view, 6), 250.0, "one left out");
+        type_keys(&mut view, " js");
+        let name =
+            |view: &View, day: usize| view.report.calendar[day].plans[0].session.name.clone();
+        let names = [name(&view, 45), name(&view, 47)];
+        assert_eq!(names, ["Sub-T 4x4m", "Sub-T 6x3m"], "shorter reps for one");
+        type_keys(&mut view, "S");
+        let names = [name(&view, 45), name(&view, 47)];
+        assert_eq!(names, ["Sub-T 4x4m", "Sub-T 8x2m"], "then for all");
+        type_keys(&mut view, "\x1b");
+        assert_eq!(load(&view, 6), 328.0);
+        type_keys(&mut view, "<<<\n");
+        assert_eq!(load(&view, 6), 236.0);
+        assert!(
+            footer(&view).contains("7 workouts to 70%"),
+            "{}",
+            footer(&view)
+        );
+        type_keys(&mut view, "u");
+        assert!(view.draft.changes.is_empty(), "one undo step");
+        type_keys(&mut view, "yjp");
+        assert_eq!(load(&view, 7), 328.0);
+        type_keys(&mut view, ".");
+        assert_eq!(load(&view, 7), 656.0, "repeats the paste");
+        type_keys(&mut view, "u<<<\nk.");
+        assert_eq!((load(&view, 6), load(&view, 7)), (236.0, 236.0));
+    }
+
+    #[test]
+    fn progress_swap_copy_and_rename_run_from_the_palette() {
+        let mut view = big_week();
+        let names = |view: &View, week: usize| -> Vec<String> {
+            let days = 7 * week..7 * week + 7;
+            let plans = plans(view).into_iter();
+            plans
+                .filter(|(d, _)| days.contains(d))
+                .map(|p| p.1)
+                .collect()
+        };
+        type_keys(&mut view, ":progress\njj-\n");
+        let up = [
+            "Recovery 20m",
+            "Sub-T 3x9m",
+            "Easy 45m",
+            "Sub-T 4x7m",
+            "Easy 50m",
+            "Sub-T 9x3m",
+            "Easy 75m",
+        ];
+        assert_eq!(names(&view, 6), up);
+        type_keys(&mut view, "u:copy\nj\n");
+        assert_eq!(names(&view, 8), names(&view, 6));
+        assert!(footer(&view).contains("Copied 7 workouts to the week of 12-28"));
+        type_keys(&mut view, "u:swap\nkkk");
+        assert_eq!(names(&view, 4).len(), 7, "previewed on the other week");
+        type_keys(&mut view, "\n");
+        assert_eq!((names(&view, 4).len(), names(&view, 6).len()), (7, 0));
+        view.go(28);
+        type_keys(&mut view, ":swap\nj\n");
+        assert!(
+            view.draft.changes.is_empty(),
+            "swapped back: nothing changed"
+        );
+        (view.focus, view.day) = (DAYS, 43);
+        type_keys(&mut view, ":rename\n!\n");
+        assert_eq!(names(&view, 6)[1], "Sub-T 3x8m!");
+        type_keys(&mut view, ":nonsense\n");
+        assert!(footer(&view).contains("Not a command: nonsense"));
     }
 
     #[test]

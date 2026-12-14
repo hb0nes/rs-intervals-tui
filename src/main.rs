@@ -1,3 +1,4 @@
+mod adjust;
 mod api;
 mod daily;
 mod data;
@@ -8,6 +9,8 @@ mod external;
 mod graph;
 mod interactive;
 mod journal;
+mod operations;
+mod palette;
 mod planner;
 mod script;
 mod settings;

@@ -129,12 +129,13 @@ pub fn review(
         })
         .collect();
     rows.push((None, Row::default()));
-    rows.extend(effects(base, report).into_iter().map(|row| (None, row)));
+    let effects = effects(base, report, |week| report.weeks[week].drafted);
+    rows.extend(effects.into_iter().map(|row| (None, row)));
     rows
 }
 
-/// Load and easy/hard of every changed week, and Form at the end of the last.
-pub fn effects(base: &Report, report: &Report) -> Vec<Row> {
+/// Load and easy/hard of some weeks, and Form at the end of the last.
+pub fn effects(base: &Report, report: &Report, weeks: impl Fn(usize) -> bool) -> Vec<Row> {
     let muted = |text: &str| Span::styled(text.to_string(), MUTED);
     let share = |t: &Totals| {
         t.easy_share().map_or("–".into(), |easy| {
@@ -144,7 +145,7 @@ pub fn effects(base: &Report, report: &Report) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut form = None;
     for (i, (old, new)) in base.weeks.iter().zip(&report.weeks).enumerate() {
-        if !new.drafted {
+        if !weeks(i) {
             continue;
         }
         rows.push(Row::new(vec![

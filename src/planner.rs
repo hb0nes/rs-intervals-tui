@@ -17,6 +17,8 @@ use crate::{
     draft::{At, Changes, Edit, Mark},
     interactive::{Refresh, Reveal, View},
     journal::{self, Entry},
+    operations::{self, Kind, OtherWeek, Proposal},
+    palette::{self, Action, Palette},
     sheet::{self, Conflicts, Row},
     steps::{Editor, Pressed, STEADY},
     ui::{DAYS, HARD, MUTED, ORANGE, signed},
@@ -30,7 +32,10 @@ pub enum Mode {
     Normal,
     /// Quitting waits for a decision about unsent changes.
     Quit,
-    Command(Input),
+    Command(Palette),
+    Rename(Box<PlanEvent>, Input),
+    Propose(Proposal),
+    Week(OtherWeek),
     Review(Review),
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
@@ -81,9 +86,10 @@ pub struct Register {
 pub enum Repeat {
     Delete,
     Paste,
+    Propose(Kind),
 }
 
-const PAST: &str = "Past the loaded weeks · start with a higher week count";
+pub const PAST: &str = "Past the loaded weeks · start with a higher week count";
 
 pub struct Review {
     at: usize,
@@ -178,7 +184,7 @@ impl View {
         };
         match c {
             'u' => self.travel(true),
-            ':' => self.mode = Mode::Command(Input::default()),
+            ':' => self.mode = Mode::Command(Palette::new(self.focus == DAYS, self.focus <= DAYS)),
             'W' => self.review(false),
             _ if self.focus > DAYS => return false,
             'h' | 'j' | 'k' | 'l' | 'H' | 'L' if self.selection.is_some() => self.extend(c),
@@ -197,23 +203,15 @@ impl View {
             'd' => self.delete(),
             'p' => self.paste(),
             'm' => self.pick_up(),
-            'E' if self.focus == DAYS => {
-                if let Some(event) = self.single() {
-                    self.writing = Some(Writing::new(event, None));
-                }
-            }
-            'e' if self.focus == DAYS => {
-                if let Some(event) = self.single() {
-                    match Editor::new(event, self.at(), false) {
-                        Some(editor) => self.mode = Mode::Steps(Box::new(editor)),
-                        None => self.notice = Some("No steps here · E edits the text".into()),
-                    }
-                }
-            }
+            '<' => self.scale(90),
+            '>' => self.scale(110),
+            'E' if self.focus == DAYS => self.edit_text(),
+            'e' if self.focus == DAYS => self.edit_steps(),
             'o' if self.focus == DAYS => self.start_new(),
             '.' => match self.last {
                 Some(Repeat::Delete) => self.delete(),
                 Some(Repeat::Paste) => self.paste(),
+                Some(Repeat::Propose(kind)) => self.propose_again(kind),
                 None => self.notice = Some("Nothing to repeat".into()),
             },
             _ => return false,
@@ -234,17 +232,37 @@ impl View {
                 KeyCode::Esc => self.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::Command(input) => match key.code {
-                KeyCode::Esc => self.mode = Mode::Normal,
-                _ if stop => self.mode = Mode::Normal,
-                KeyCode::Backspace if input.value().is_empty() => self.mode = Mode::Normal,
-                KeyCode::Enter => {
-                    let command = input.value().trim().to_string();
+            Mode::Command(palette) => match palette.press(key) {
+                palette::Pressed::Stay => {}
+                palette::Pressed::Close => self.mode = Mode::Normal,
+                palette::Pressed::Unknown(text) => {
                     self.mode = Mode::Normal;
-                    return self.command(&command);
+                    self.notice = Some(format!("Not a command: {text}"));
+                }
+                palette::Pressed::Run(action) => {
+                    self.mode = Mode::Normal;
+                    return self.run(action);
+                }
+            },
+            Mode::Rename(event, input) => match key.code {
+                _ if key.code == KeyCode::Esc || stop => self.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let name = input.value().trim().to_string();
+                    if name.is_empty() {
+                        self.notice = Some("The name is empty".into());
+                    } else {
+                        let event = PlanEvent {
+                            name,
+                            ..*event.clone()
+                        };
+                        self.mode = Mode::Normal;
+                        self.keep(event);
+                    }
                 }
                 _ => type_into(input, key),
             },
+            Mode::Propose(_) => self.press_proposal(key),
+            Mode::Week(_) => self.press_week(key),
             Mode::Review(_) => self.press_review(key, stop),
             Mode::Reverts(entries, at) => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => *at = (*at + 1).min(entries.len() - 1),
@@ -307,6 +325,28 @@ impl View {
         true
     }
 
+    fn edit_text(&mut self) {
+        if let Some(event) = self.single() {
+            self.writing = Some(Writing::new(event, None));
+        }
+    }
+
+    fn edit_steps(&mut self) {
+        if let Some(event) = self.single() {
+            match Editor::new(event, self.at(), false) {
+                Some(editor) => self.mode = Mode::Steps(Box::new(editor)),
+                None => self.notice = Some("No steps here · E edits the text".into()),
+            }
+        }
+    }
+
+    fn scale(&mut self, percent: u32) {
+        self.propose(Kind::Scale {
+            percent,
+            shorter: false,
+        });
+    }
+
     /// Opens the step editor on a workout of one easy step, on the cursor's day.
     fn start_new(&mut self) {
         self.selection = None;
@@ -325,12 +365,18 @@ impl View {
         }
     }
 
-    /// Shows the dashboard as edits would leave it, with the cursor on the first of them.
-    fn preview(&mut self, edits: Vec<Edit>) {
-        let first = edits[0].0;
+    /// Shows the dashboard as edits would leave it.
+    pub fn show_draft(&mut self, edits: Vec<Edit>) {
         let mut draft = self.draft.clone();
         draft.apply(self.at(), &self.base.events, edits);
         self.report = self.base.drafted(&draft.changes);
+        self.clamp();
+    }
+
+    /// The same, with the cursor on the first of them.
+    fn preview(&mut self, edits: Vec<Edit>) {
+        let first = edits[0].0;
+        self.show_draft(edits);
         self.seek(first);
     }
 
@@ -451,7 +497,7 @@ impl View {
     }
 
     /// A workout as drafted.
-    fn planned(&self, key: PlanKey) -> Option<PlanEvent> {
+    pub fn planned(&self, key: PlanKey) -> Option<PlanEvent> {
         self.draft.event(&self.base.events, key).cloned()
     }
 
@@ -510,7 +556,7 @@ impl View {
     }
 
     /// Whether every workout lands on a loaded day.
-    fn fits(&self, edits: &[Edit]) -> bool {
+    pub fn fits(&self, edits: &[Edit]) -> bool {
         edits
             .iter()
             .filter_map(|(_, event)| event.as_ref())
@@ -593,22 +639,36 @@ impl View {
         self.show();
     }
 
-    fn command(&mut self, command: &str) -> bool {
-        match command {
-            "" => {}
-            "w" => self.review(false),
-            "wq" | "x" if self.draft.changes.is_empty() => return false,
-            "wq" | "x" => self.review(true),
-            "q" => return self.quit(),
-            "q!" => return false,
-            "revert" => match journal::path().map(|path| journal::read(&path)) {
+    /// Runs an operation from the palette; false ends the program.
+    fn run(&mut self, action: Action) -> bool {
+        match action {
+            Action::New => self.start_new(),
+            Action::Steps => self.edit_steps(),
+            Action::Text => self.edit_text(),
+            Action::Rename => {
+                if let Some(event) = self.single() {
+                    let name = event.name.clone().into();
+                    self.mode = Mode::Rename(Box::new(event), name);
+                }
+            }
+            Action::Scale => self.scale(90),
+            Action::Progress => self.propose(Kind::Progress),
+            Action::Swap => self.pick_week(false),
+            Action::CopyTo => self.pick_week(true),
+            Action::Move => self.pick_up(),
+            Action::Delete => self.delete(),
+            Action::Send => self.review(false),
+            Action::SendQuit if self.draft.changes.is_empty() => return false,
+            Action::SendQuit => self.review(true),
+            Action::Quit => return self.quit(),
+            Action::QuitNow => return false,
+            Action::Revert => match journal::path().map(|path| journal::read(&path)) {
                 Some(Ok(entries)) if !entries.is_empty() => {
                     self.mode = Mode::Reverts(entries.into_iter().rev().collect(), 0);
                 }
                 Some(Err(err)) => self.notice = Some(format!("Couldn't read the journal: {err}")),
                 _ => self.notice = Some("Nothing sent yet".into()),
             },
-            _ => self.notice = Some(format!("Not a command: {command}")),
         }
         true
     }
@@ -772,7 +832,7 @@ impl View {
 
     /// The planned workouts an operation works on, and those it leaves alone because they have
     /// been run: the selection, the one under the cursor, or on the overview the whole week.
-    fn targets(&self) -> (Vec<PlanKey>, Vec<PlanKey>) {
+    pub fn targets(&self) -> (Vec<PlanKey>, Vec<PlanKey>) {
         let single = self.focus == DAYS && self.selection.is_none();
         let (first, last) = self.span();
         let mut plans: Vec<&Planned> = Vec::new();
@@ -791,7 +851,7 @@ impl View {
     }
 
     /// Says what an operation had to leave alone.
-    fn skipped(&self, open: usize, locked: usize) -> Option<String> {
+    pub fn skipped(&self, open: usize, locked: usize) -> Option<String> {
         let single = self.focus == DAYS && self.selection.is_none();
         match (open, locked) {
             (0, 0) => Some("No planned workout here".into()),
@@ -822,7 +882,7 @@ impl View {
     }
 
     /// One undo step. Returns whether the draft changed.
-    fn edit(&mut self, edits: Vec<Edit>) -> bool {
+    pub fn edit(&mut self, edits: Vec<Edit>) -> bool {
         let at = self.at();
         let changed = self.draft.apply(at, &self.base.events, edits);
         if changed {
@@ -898,10 +958,15 @@ impl View {
                 bold(format!(" {} ", count(changes, "unsent change"))),
                 Span::raw(" w send · d discard · Esc stay"),
             ])),
-            Mode::Command(input) => {
-                let mut spans = vec![Span::raw(" :")];
+            Mode::Rename(_, input) => {
+                let mut spans = vec![bold(" Name  ".into())];
                 spans.extend(field(input));
+                let hint = self.notice.as_deref().unwrap_or("Enter rename · Esc back");
+                spans.push(Span::styled(format!("  {hint}"), MUTED));
                 lines.push(Line::from(spans));
+            }
+            Mode::Propose(_) | Mode::Week(_) => {
+                lines.push(Line::raw(operations::footer(&self.mode)));
             }
             _ => lines.push(Line::raw("")),
         }
@@ -918,7 +983,9 @@ impl View {
         };
         Line::from(vec![
             Span::styled(format!(" {size} selected "), Style::new().fg(ORANGE).bold()),
-            Span::raw(" hjkl HL extend · y yank · d delete · m move · Esc drop"),
+            Span::raw(
+                " hjkl HL extend · y yank · d delete · m move · < > scale · : more · Esc drop",
+            ),
         ])
     }
 
@@ -950,6 +1017,9 @@ impl View {
     pub fn draw_mode(&self, buf: &mut Buffer, area: Rect) {
         match &self.mode {
             Mode::Review(review) => self.draw_review(review, buf, area),
+            Mode::Command(palette) => palette.draw(buf, area),
+            Mode::Propose(proposal) => self.draw_proposal(proposal, buf, area),
+            Mode::Week(pick) => self.draw_weeks(pick, buf, area),
             Mode::Steps(editor) => editor.draw(&self.base.zones, buf, area),
             Mode::Reverts(entries, at) => {
                 let rows: Vec<Row> = entries
