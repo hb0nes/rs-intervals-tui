@@ -3,7 +3,7 @@ use std::{
     io,
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::Local;
@@ -54,6 +54,7 @@ pub struct View {
     pub local: crate::local::Local,
     pub focus: usize,
     help: Option<crate::palette::Help>,
+    quit_until: Option<Instant>,
     pub day: usize,
     /// Which of the day's `pairs` the cursor is on.
     pub pair: usize,
@@ -111,6 +112,7 @@ impl View {
             local: Default::default(),
             focus: 0,
             help: None,
+            quit_until: None,
             day: report.today_index.unwrap_or(0),
             pair: 0,
             dashboard_top: 0,
@@ -140,6 +142,32 @@ impl View {
 
     /// Handles a key; false ends the program.
     fn press(&mut self, key: KeyEvent) -> bool {
+        self.press_at(key, Instant::now())
+    }
+
+    fn expire_quit(&mut self, now: Instant) -> bool {
+        self.quit_until.take_if(|until| now > *until).is_some()
+    }
+
+    fn press_at(&mut self, key: KeyEvent, now: Instant) -> bool {
+        self.expire_quit(now);
+        let pending = self.quit_until.take().is_some();
+        if pending && BACK.matches(key) {
+            return true;
+        }
+        if self.on_dashboard()
+            && self.help.is_none()
+            && matches!(self.mode, Mode::Normal | Mode::Recover)
+            && CLOSE.matches(key)
+        {
+            if key.kind != KeyEventKind::Press {
+                return true;
+            }
+            if !pending {
+                self.quit_until = Some(now + Duration::from_millis(500));
+                return true;
+            }
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
@@ -698,7 +726,15 @@ impl View {
     /// that work there.
     fn footer(&self) -> Vec<Line<'static>> {
         let (mut lines, idle) = self.plan_footer();
-        if idle {
+        if self.quit_until.is_some() {
+            if !idle {
+                lines.pop();
+            }
+            lines.push(Line::from(vec![
+                ui::badge("QUIT", ACCENT),
+                Span::raw(format!(" Press {CLOSE} again to quit · {BACK} cancel")),
+            ]));
+        } else if idle {
             let (mode, role, panel, help) = self.keys();
             lines.push(Line::from(vec![
                 ui::badge(mode, role),
@@ -791,7 +827,7 @@ impl View {
         let area = frame.area();
         if area.width < 30 || area.height < 5 {
             frame.render_widget(
-                Paragraph::new(format!("Widen terminal · {CLOSE} quit")),
+                Paragraph::new(format!("Widen terminal · {CLOSE}{CLOSE} quit")),
                 area,
             );
             return;
@@ -1002,6 +1038,10 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
                 let result = api.conflicts(&changes, &zones);
                 Message::Checked(id, result.map_err(|err| format!("{err:#}")))
             }
+            Job::PasteTemplates(paste) => Message::Managed(
+                api.paste_templates(&paste, &zones)
+                    .map_err(|e| format!("{e:#}")),
+            ),
             Job::Manage(change) => {
                 Message::Managed(api.manage(&change, &zones).map_err(|e| format!("{e:#}")))
             }
@@ -1130,6 +1170,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     }
                 }
             }
+            dirty |= view.expire_quit(Instant::now());
             if dirty {
                 if let Some(file) = &mut checkpoint
                     && !matches!(view.mode, Mode::Recover)
@@ -1150,7 +1191,11 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                 terminal.draw(|frame| view.draw(frame, &streams, color))?;
                 dirty = false;
             }
-            if !event::poll(Duration::from_millis(100))? {
+            let poll = Duration::from_millis(100);
+            let wait = view.quit_until.map_or(poll, |until| {
+                poll.min(until.saturating_duration_since(Instant::now()))
+            });
+            if !event::poll(wait)? {
                 continue;
             }
             match event::read()? {
@@ -1384,15 +1429,18 @@ mod tests {
         view.replace(view.base.clone());
         assert_eq!(view.draft.changes.len(), 2, "a refresh keeps the draft");
 
+        assert!(view.press(char_key('q')));
         assert!(view.press(char_key('q')), "unsent changes hold the door");
         assert!(footer(&view).contains("2 unsent changes"));
         view.press(key(KeyCode::Esc));
-        assert!(view.press(char_key('q')) && !view.press(char_key('d')));
+        type_keys(&mut view, "qq");
+        assert!(!view.press(char_key('d')));
         view.mode = Mode::Normal;
         view.press(char_key('u'));
         assert_eq!((view.day, view.draft.changes.len()), (28, 1));
         view.press(char_key('u'));
         assert_eq!((view.day, view.pair), (32, 1), "undo goes to the change");
+        assert!(view.press(char_key('q')));
         assert!(!view.press(char_key('q')));
     }
 
@@ -1457,7 +1505,7 @@ mod tests {
             view.press(char_key(c));
         }
         view.go(33);
-        for c in "dqw".chars() {
+        for c in "dqqw".chars() {
             assert!(view.press(char_key(c)));
         }
         view.checked(Ok(Conflicts::new()));
@@ -1540,6 +1588,185 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_quit_requires_two_consecutive_presses_in_half_a_second() {
+        let mut v = big_week();
+        let start = Instant::now();
+        let q = char_key('q');
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(v.press_at(q, start));
+        assert!(footer(&v).contains("again to quit"));
+        assert!(v.expire_quit(at(501)));
+        assert!(!footer(&v).contains("again to quit"));
+        assert!(v.press_at(q, at(502)));
+        assert!(v.press_at(q, at(1003)));
+        assert!(v.press_at(key(KeyCode::Esc), at(1010)));
+        assert!(v.press_at(q, at(1100)));
+        assert!(v.press_at(char_key('j'), at(1110)));
+        assert!(v.press_at(q, at(1150)));
+        assert!(!v.press_at(q, at(1650)));
+    }
+
+    #[test]
+    fn marked_days_footer_fits_and_space_keeps_the_first_mark() {
+        let mut v = big_week();
+        type_keys(&mut v, "V ");
+        assert_eq!(v.focus, DAYS);
+        for (input, days) in [("", 1), (" ", 1), ("ll", 1), (" ", 2), ("ll ", 3), (" ", 2)] {
+            type_keys(&mut v, input);
+            assert_eq!(v.selected_days().len(), days);
+            assert!(v.footer().last().unwrap().width() <= 80, "{}", footer(&v));
+        }
+        type_keys(&mut v, "\x1b");
+        assert!(v.selection.is_none());
+    }
+
+    #[test]
+    fn new_workout_uses_every_selected_day_and_cancelling_restores_selection() {
+        for (keys, days) in [
+            ("v", vec![42, 43, 44, 45, 46, 47, 48]),
+            ("\nvllllll", vec![42, 43, 44, 45, 46, 47, 48]),
+            ("\nllllllvhhhhhh", vec![42, 43, 44, 45, 46, 47, 48]),
+            ("V ll ll ", vec![42, 44, 46]),
+            ("\nV ll ll l", vec![42, 44, 46]),
+        ] {
+            let mut v = big_week();
+            v.shelve(Ok(crate::library::tests::library()));
+            type_keys(&mut v, keys);
+            let from = v.day;
+            let original = plans(&v);
+            type_keys(&mut v, "oeasy");
+            assert!(
+                draw(&v).contains(&format!("{} days", days.len())),
+                "{}",
+                draw(&v)
+            );
+            assert_eq!(v.day, from);
+            assert!(v.draft.changes.is_empty());
+            assert_eq!(plans(&v).len(), original.len() + days.len());
+            type_keys(&mut v, "\x1b");
+            assert_eq!(plans(&v), original);
+            assert_eq!(v.selected_days(), days);
+            type_keys(&mut v, "olong\n");
+            assert!(v.selection.is_none());
+            assert_eq!(v.draft.changes.len(), days.len());
+            let got: Vec<_> = plans(&v)
+                .into_iter()
+                .filter(|(_, name)| name == "Long")
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(got, days);
+            type_keys(&mut v, "u");
+            assert_eq!(plans(&v), original);
+            assert!(v.draft.changes.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_workout_also_respects_the_range() {
+        for keys in ["O", "oempty\n"] {
+            let mut v = big_week();
+            let original = plans(&v);
+            type_keys(&mut v, "\nvll");
+            type_keys(&mut v, keys);
+            type_keys(&mut v, "++\n");
+            assert_eq!(v.draft.changes.len(), 3);
+            assert_eq!(
+                plans(&v)
+                    .iter()
+                    .filter(|(_, name)| name == "Easy 32m")
+                    .count(),
+                3
+            );
+            type_keys(&mut v, "u");
+            assert_eq!(plans(&v), original);
+        }
+    }
+
+    #[test]
+    fn library_edits_names_inline_and_opens_workouts_with_enter_or_e() {
+        let mut v = big_week();
+        v.fetch = Refresh::Running;
+        v.shelve(Ok(crate::library::tests::library()));
+        type_keys(&mut v, "b");
+        for (keys, name) in [
+            ("a!", "Easy 45m!"),
+            ("iPre ", "Pre Easy 45m"),
+            ("cShort", "Short"),
+        ] {
+            type_keys(&mut v, keys);
+            assert!(
+                draw(&v)
+                    .lines()
+                    .any(|l| l.contains('▶') && l.contains(name)),
+                "{}",
+                draw(&v)
+            );
+            type_keys(&mut v, "\n");
+            assert!(draw(&v).contains(&format!("After · {name}")));
+            type_keys(&mut v, "\x1b");
+            assert!(v.job.is_none());
+        }
+        for keys in ["\n", "e"] {
+            type_keys(&mut v, keys);
+            let w = v.writing.take().unwrap();
+            assert!(w.text.starts_with("name: Easy 45m"));
+            v.written(w, Ok(None));
+        }
+    }
+
+    #[test]
+    fn library_paste_previews_new_names_and_leaves_the_calendar_register_alone() {
+        let mut v = big_week();
+        v.fetch = Refresh::Running;
+        v.shelve(Ok(crate::library::tests::library()));
+        type_keys(&mut v, "\nybp");
+        assert!(draw(&v).contains("Nothing yanked"));
+        type_keys(&mut v, "y\x1bbp");
+        assert!(draw(&v).contains("Easy 45m (copy)"));
+        type_keys(&mut v, "l");
+        assert!(draw(&v).contains("into Workouts") && !draw(&v).contains("(copy)"));
+        type_keys(&mut v, "\x1bVyp");
+        assert!(v.job.is_none());
+        assert!(draw(&v).contains("Paste 2 templates into Singles"));
+        type_keys(&mut v, "\n");
+        let Some(Job::PasteTemplates(paste)) = v.job.take() else {
+            panic!()
+        };
+        assert_eq!(paste.folder, 7);
+        assert_eq!(paste.events[0].name, "Easy 45m (copy)");
+        assert_eq!(paste.events[1].name, "Hills");
+        assert!(
+            paste
+                .events
+                .iter()
+                .all(|e| matches!(e.key, crate::workout::PlanKey::New(_)))
+        );
+        v.managed(Ok("Saved".into()));
+        let mut library = crate::library::tests::library();
+        let mut saved = paste.events[0].clone();
+        saved.key = crate::workout::PlanKey::Sent(42);
+        library[1].workouts.push(saved);
+        v.fetch = Refresh::Running;
+        v.shelve(Ok(library));
+        assert!(
+            draw(&v)
+                .lines()
+                .any(|l| l.contains("▶") && l.contains("(copy)"))
+        );
+        type_keys(&mut v, "p");
+        assert!(draw(&v).contains("(copy 2)"));
+        type_keys(&mut v, "\x1b\x1bp");
+        assert_eq!(v.draft.changes.len(), 1);
+        assert_eq!(
+            plans(&v)
+                .iter()
+                .filter(|(_, n)| n == "Recovery 20m")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn picker_keeps_filter_in_place_and_name_is_editable_from_days() {
         let mut v = big_week();
         v.shelve(Ok(crate::library::tests::library()));
@@ -1615,7 +1842,7 @@ mod tests {
         let text = writing.text.replace("8x", "6x");
         v.written(writing, Ok(Some(text)));
         assert!(draw(&v).contains("6x"));
-        type_keys(&mut v, "\x1ba");
+        type_keys(&mut v, "\x1bo");
         let writing = v.writing.take().unwrap();
         v.written(
             writing,
@@ -1729,7 +1956,7 @@ mod tests {
                 ("\x1be", "STEP"),
                 ("v3r", "SET"),
                 ("\nW", "REVIEW"),
-                ("\x1bq", "QUIT"),
+                ("\x1bqq", "QUIT"),
             ] {
                 type_keys(&mut view, input);
                 terminal
@@ -2229,6 +2456,7 @@ mod tests {
         assert_eq!(view.focus, 2, "zoom skips the days panel");
         assert!(view.press(char_key('q')));
         assert!(view.zoom.is_none());
+        assert!(view.press(char_key('q')));
         assert!(!view.press(char_key('q')));
     }
 
@@ -2523,6 +2751,7 @@ mod tests {
         assert!(view.detail.is_none());
         view.press(key(KeyCode::Enter));
         assert!(view.press(char_key('q')) && view.detail.is_none());
+        assert!(view.press(char_key('q')));
         assert!(!view.press(char_key('q')));
     }
     #[test]

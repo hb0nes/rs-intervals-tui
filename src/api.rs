@@ -259,6 +259,46 @@ impl Api {
         }
     }
 
+    pub fn paste_templates(
+        &self,
+        paste: &crate::library::manage::Paste,
+        zones: &Zones,
+    ) -> Result<String> {
+        let folders = self.library(zones)?;
+        let folder = folders
+            .iter()
+            .find(|f| !f.plan && f.id == paste.folder && f.name == paste.name)
+            .context("Destination changed. Reload the library.")?;
+        let mut names: std::collections::BTreeSet<_> =
+            folder.workouts.iter().map(|e| &e.name).collect();
+        let total = paste.events.len();
+        ensure!(total > 0, "Nothing to paste");
+        for e in &paste.events {
+            ensure!(
+                names.insert(&e.name),
+                "{} already exists. Review the paste again.",
+                e.name
+            );
+        }
+        for (i, event) in paste.events.iter().enumerate() {
+            self.save(&Saving {
+                event: event.clone(),
+                place: Place::Folder(folder.id),
+            })
+            .with_context(|| {
+                format!(
+                    "Confirmed {i}/{total} copies. Check {} before retrying.",
+                    event.name
+                )
+            })?;
+        }
+        Ok(format!(
+            "Pasted {} into {}",
+            crate::planner::count(total, "template"),
+            folder.name
+        ))
+    }
+
     /// Saves a workout as a template in the library.
     pub fn save(&self, saving: &Saving) -> Result<()> {
         let mut body = fields(&saving.event);
@@ -577,6 +617,46 @@ pub(crate) mod tests {
             (PlanKey::New(id), change(None, Some(event(0, 7, "Copy")))),
         ]);
         (changes, id)
+    }
+
+    #[test]
+    fn paste_creates_only_new_templates_and_reports_partial_saves() {
+        use crate::library::manage::Paste;
+        for status in [200, 409] {
+            let (api, log) = stub(move |request, body| match request {
+                "GET folders" => (
+                    200,
+                    json!([{"id":7,"type":"FOLDER","name":"Runs","children":[
+                        {"id":41,"type":"Run","name":"Easy","description":"- 20m 70% Pace"}
+                    ]}]),
+                ),
+                "POST workouts" if body["name"] == "Hills" => (status, json!({"id":43})),
+                "POST workouts" => (200, json!({"id":42})),
+                _ => (404, json!({})),
+            });
+            let zones = Zones::default();
+            let mut paste = Paste {
+                folder: 7,
+                name: "Runs".into(),
+                events: vec![event(1, 4, "Easy (copy)"), event(2, 5, "Easy")],
+            };
+            assert!(api.paste_templates(&paste, &zones).is_err());
+            assert_eq!(log.lock().unwrap().len(), 1);
+            paste.events[1].name = "Hills".into();
+            let result = api.paste_templates(&paste, &zones);
+            if status == 409 {
+                assert!(result.unwrap_err().to_string().contains("Confirmed 1/2"));
+            } else {
+                assert_eq!(result.unwrap(), "Pasted 2 templates into Runs");
+            }
+            let calls = log.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            for (method, body) in &calls[2..] {
+                assert_eq!(method, "POST workouts");
+                assert_eq!(body["folder_id"], 7);
+                assert!(body.get("id").is_none() && body.get("start_date_local").is_none());
+            }
+        }
     }
 
     #[test]

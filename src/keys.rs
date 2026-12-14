@@ -98,13 +98,13 @@ shortcuts! {
     Navigation [PAGE_DOWN = Char('d'), PAGE_UP = Char('u')] "scroll half a page" "" Ctrl;
     Navigation [OPEN = Enter, BACK = Esc] "open or zoom / back" "";
     Dashboard [REFRESH = Char('R'), REFRESH_ALT = Char('r')] "refresh" "";
-    Dashboard [CLOSE = Char('q')] "quit" "";
+    Dashboard [CLOSE = Char('q')] "press twice within 0.5s to quit" "";
     Dashboard [HELP = Char('?')] "search shortcuts" "";
     Display [LAYOUT = Char('o')] "rows or cards" "" Ctrl;
     Display [GRAPH = Char('g')] "graph style" "" Ctrl;
     Display [THEME = Char('t')] "theme" "" Ctrl;
     Plan [SELECT = Char('v'), WEEKS = Char('V')] "range / mark days, whole weeks on overview" "";
-    Plan [TOGGLE_DAY = Char(' ')] "toggle marked day" "";
+    Plan [TOGGLE_DAY = Char(' ')] "mark days in week / toggle day" "";
     Plan [COMMAND = Char(':')] "command palette" "";
     Plan [REPEAT = Char('.')] "repeat last change" "";
     Plan [UNDO = Char('u')] "undo" "";
@@ -147,13 +147,15 @@ shortcuts! {
     Quit [STAY = Esc] "stay" "stay";
     Recovery [RESTORE = Char('r')] "restore draft" "restore";
     Recovery [DROP = Char('d')] "discard draft" "discard";
-    Recovery [LEAVE = Char('q')] "keep saved and quit" "keep";
+    Recovery [LEAVE = Char('q')] "press twice to keep saved and quit" "twice to keep";
     Picker [FILTER = Char('f')] "cycle filter" "" Ctrl;
     Picker [FAVOURITE = Char('*')] "toggle favourite" "";
     Picker [PREVIEW_UP = KeyCode::PageUp, PREVIEW_DOWN = KeyCode::PageDown] "scroll steps" "";
     Picker [PICK_DOWN = KeyCode::Down, PICK_UP = KeyCode::Up] "navigate list" "";
     Picker [PICK_J = ROW_DOWN, PICK_K = ROW_UP, PICK_N = Char('n'), PICK_P = Char('p')] "navigate list" "" Ctrl;
-    Library [LIB_ADD = Char('a'), LIB_EDIT = Char('e'), LIB_DELETE = Char('d')] "create / edit / review deletion" "";
+    Library [LIB_ADD = Char('o'), LIB_EDIT = Char('e'), LIB_DELETE = Char('d')] "create / edit / review deletion" "";
+    Library [LIB_APPEND = Char('a'), LIB_INSERT = Char('i'), LIB_CHANGE = Char('c')] "append / insert / clear name" "";
+    Library [LIB_YANK = Char('y'), LIB_PASTE = Char('p')] "yank current or marked / paste copies" "";
     Library [LIB_CONFIRM = Char('D')] "confirm reviewed deletion" "";
     Library [LIB_MARK = Char(' '), LIB_ALL = Char('V')] "mark one / all filtered" "";
     Library [LIB_SEARCH = Char('/')] "search name or folder" "";
@@ -207,7 +209,13 @@ fn shared() -> impl Iterator<Item = (Scope, &'static str, String)> {
             format!("{ROW_DOWN}/{ROW_UP} {PICK_J}/{PICK_K}"),
         ),
         (Library, "filter All / Pace / Power", FILTER.to_string()),
+        (Library, "edit workout", OPEN.to_string()),
         (Library, "rename / reload", format!("{NAME} / {REFRESH}")),
+        (
+            Library,
+            "paste folder / inspect",
+            format!("{LEFT}/{RIGHT} {ROW_DOWN}/{ROW_UP}"),
+        ),
         (
             Batch,
             "inspect / scroll steps",

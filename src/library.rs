@@ -83,6 +83,8 @@ pub struct Collection {
     recent: Vec<PlanEvent>,
     favourites: Vec<PlanEvent>,
     #[serde(skip)]
+    yanked: Vec<PlanEvent>,
+    #[serde(skip)]
     pub dirty: bool,
 }
 impl Collection {
@@ -205,6 +207,7 @@ impl View {
                     self.fetch = Refresh::Idle;
                 }
                 self.library = Some(library);
+                self.focus_saved_template();
             }
             Err(err) => self.fetch = Refresh::Failed(err),
         }
@@ -277,7 +280,6 @@ impl View {
     }
 
     pub fn pick_template(&mut self) {
-        self.selection = None;
         self.want_library();
         self.mode = Mode::Pick(Picker {
             source: 0,
@@ -308,7 +310,7 @@ impl View {
         self.redraft();
         self.return_to(from);
         if let Some(event) = event {
-            self.preview(vec![(event.key, Some(event))]);
+            self.preview_workout(event);
         }
     }
 
@@ -372,7 +374,32 @@ impl View {
         let found = self.found(picker);
         let templates = self.templates();
         let wanted = 6;
-        let day = picker.from.date.format("%a %m-%d");
+        let day = if self.selection.is_some() {
+            let days = self.selected_days();
+            let dates = |i| self.report.date(i).format("%a %d").to_string();
+            match days.as_slice() {
+                [one] => dates(*one),
+                [first, .., last] if *last - *first + 1 == days.len() => {
+                    format!(
+                        "{} days · {} to {}",
+                        days.len(),
+                        dates(*first),
+                        dates(*last)
+                    )
+                }
+                _ if days.len() <= 4 => format!(
+                    "{} days · {}",
+                    days.len(),
+                    days.iter()
+                        .map(|&i| dates(i))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                _ => format!("{} marked days", days.len()),
+            }
+        } else {
+            picker.from.date.format("%a %m-%d").to_string()
+        };
         let title = format!(
             "New workout · {day} · {} · {}/{}",
             SOURCES[picker.source],

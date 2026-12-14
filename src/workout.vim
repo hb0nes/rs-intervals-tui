@@ -24,10 +24,11 @@ if has('syntax')
   if getline(1) =~ '^### workout'
     nnoremap <silent><buffer> ]w :call search('^### workout', 'w')<CR>
     nnoremap <silent><buffer> [w :call search('^### workout', 'bw')<CR>
-    setlocal statusline=\ WORKOUTS\ \ \ [w\ ]w\ jump\ \ :wq\ review\ \ :cq\ cancel\ %=%l/%L
+    let &l:statusline = ' WORKOUTS   [w ]w jump  :wq review'
   else
-    setlocal statusline=\ WORKOUT\ \ :wq\ accept\ \ :cq\ cancel\ %=%l/%L
+    let &l:statusline = ' WORKOUT  :wq return'
   endif
+  let &l:statusline .= '  :q close  :cq cancel %=%l/%L'
   set laststatus=2
   normal! gg
 endif

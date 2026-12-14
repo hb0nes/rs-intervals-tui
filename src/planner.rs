@@ -125,6 +125,7 @@ pub enum Job {
     Send(Changes),
     Save(Box<Saving>),
     Manage(crate::library::manage::Change),
+    PasteTemplates(crate::library::manage::Paste),
 }
 
 /// The outcome of a send, and why the journal could not be written, if it couldn't.
@@ -244,10 +245,27 @@ impl View {
                     })
                 };
             }
-            keys::TOGGLE_DAY if self.marked().is_some() => {
-                let marked = self.selection.as_mut().unwrap().marked.as_mut().unwrap();
-                if !marked.insert(self.day) {
-                    marked.remove(&self.day);
+            keys::TOGGLE_DAY if self.selection.is_some() => {
+                if self.focus == 0 {
+                    if self.span().1 - self.span().0 >= 7 {
+                        self.notice = Some(format!("Multiple weeks selected · {BACK} clears"));
+                        return true;
+                    }
+                    self.focus = DAYS;
+                    self.selection = Some(Selection {
+                        anchor: self.day,
+                        weeks: false,
+                        marked: Some([self.day].into()),
+                    });
+                    self.show();
+                } else if let Some(marked) = self.selection.as_mut().and_then(|s| s.marked.as_mut())
+                {
+                    if !marked.insert(self.day) && marked.len() > 1 {
+                        marked.remove(&self.day);
+                    }
+                } else {
+                    let (first, last) = self.span();
+                    self.selection.as_mut().unwrap().marked = Some((first..=last).collect());
                 }
             }
             keys::REPEAT => match self.last {
@@ -388,7 +406,7 @@ impl View {
             Mode::Steps(editor) => match editor.press(key, &self.base.zones) {
                 Pressed::Stay => {
                     let event = editor.event.clone();
-                    self.preview(vec![(event.key, Some(event))]);
+                    self.preview_workout(event);
                 }
                 Pressed::Keep => {
                     if let Mode::Steps(editor) = std::mem::take(&mut self.mode) {
@@ -467,7 +485,7 @@ impl View {
             ..PlanEvent::default()
         }
         .with_text(STEADY.into(), &self.base.zones);
-        self.preview(vec![(event.key, Some(event.clone()))]);
+        self.preview_workout(event.clone());
         if let Some(editor) = Editor::new(event, from, true) {
             self.mode = Mode::Steps(Box::new(editor));
         }
@@ -488,12 +506,65 @@ impl View {
         self.seek(first);
     }
 
-    /// Takes an edited workout into the draft.
+    pub fn selected_days(&self) -> Vec<usize> {
+        if let Some(marked) = self.marked() {
+            return marked.iter().copied().collect();
+        }
+        let (start, end) = self.span();
+        (start..=end).collect()
+    }
+
+    /// Keep the anchor fixed while previewing a range, even when selected backwards.
+    fn workout_edits(&self, event: &PlanEvent) -> Vec<Edit> {
+        if self.selection.is_none() {
+            return vec![(event.key, Some(event.clone()))];
+        }
+        let days = self.selected_days();
+        let anchor = if days.contains(&self.day) {
+            self.day
+        } else {
+            days[0]
+        };
+        days.into_iter()
+            .map(|day| {
+                let key = if day == anchor {
+                    event.key
+                } else {
+                    PlanKey::New(Uuid::new_v4())
+                };
+                let mut plan = copy(event, key);
+                plan.start = self.report.date(day).and_time(event.start.time());
+                (key, Some(plan))
+            })
+            .collect()
+    }
+
+    pub fn preview_workout(&mut self, event: PlanEvent) {
+        let edits = self.workout_edits(&event);
+        if self.selection.is_some() {
+            self.show_draft(edits);
+        } else {
+            self.preview(edits);
+        }
+    }
+
     pub fn keep(&mut self, event: PlanEvent) {
-        let key = event.key;
-        self.edit(vec![(key, Some(event))]);
-        self.redraft();
-        self.seek(key);
+        let edits = self.workout_edits(&event);
+        for (key, _) in &edits {
+            if *key != event.key {
+                self.local.copy_link(&event, *key);
+            }
+        }
+        let total = edits.len();
+        self.selection = None;
+        self.edit(edits);
+        self.seek(event.key);
+        if total > 1 {
+            self.notice = Some(format!(
+                "Added {} to {total} days · {UNDO} undo",
+                event.name
+            ));
+        }
     }
 
     /// The workout under the cursor, if it can be changed.
@@ -539,7 +610,7 @@ impl View {
                     return self.keep(event);
                 };
                 self.mode = Mode::Steps(Box::new(editor));
-                self.preview(vec![(event.key, Some(event))]);
+                self.preview_workout(event);
                 return;
             }
             Ok(_) => PAST.into(),
@@ -668,10 +739,7 @@ impl View {
                 self.notice = Some("Yank a single day to paste across selected days".into());
                 return;
             }
-            let (a, b) = self.span();
-            starts = (a..=b)
-                .filter(|i| self.marked().is_none_or(|m| m.contains(i)))
-                .collect();
+            starts = self.selected_days();
             if starts.is_empty() {
                 self.notice = Some("Mark destinations first".into());
                 return;
@@ -809,10 +877,7 @@ impl View {
         match action {
             Action::Manage => self.manage(),
             Action::New => self.pick_template(),
-            Action::Blank => {
-                self.selection = None;
-                self.start_empty();
-            }
+            Action::Blank => self.start_empty(),
             Action::Yank => self.yank(),
             Action::Paste => self.paste(),
             Action::Steps => self.edit_workouts(false),
@@ -1330,19 +1395,38 @@ impl View {
     fn selected(&self) -> Line<'static> {
         let (first, last) = self.span();
         if let Some(set) = self.marked() {
+            let hint = if set.contains(&self.day) {
+                if set.len() == 1 {
+                    format!(
+                        "{} ✓ · move + {TOGGLE_DAY}",
+                        self.report.date(self.day).format("%a %d")
+                    )
+                } else {
+                    format!("{} · {TOGGLE_DAY} unmark", count(set.len(), "day"))
+                }
+            } else {
+                format!("{} · {TOGGLE_DAY} mark", count(set.len(), "day"))
+            };
             return Line::from(vec![
                 ui::badge("MARK", ui::FATIGUE),
-                Span::styled(format!(" {} ", count(set.len(), "day")), ui::ACCENT),
+                Span::styled(format!(" {hint} "), ui::ACCENT),
                 Span::raw(format!(
-                    "{TOGGLE_DAY} toggle · {} paste · {} edit · {} yank · {} delete · {BACK}",
-                    Action::Paste.key(),
-                    Action::Text.key(),
-                    Action::Yank.key(),
-                    Action::Delete.key()
+                    "· {} new  {PASTE} paste  {TEXT} edit  {YANK} yank  {DELETE} del  {BACK}",
+                    Action::New.key()
                 )),
             ]);
         }
         let days = last + 1 - first;
+        if self.focus == 0 && days == 7 {
+            return Line::from(vec![
+                ui::badge("VISUAL", ui::FATIGUE),
+                Span::styled(" 1 week ", ui::ACCENT),
+                Span::raw(format!(
+                    "· {TOGGLE_DAY} mark days · {} new · {TEXT} edit · {YANK} yank · {DELETE} delete · {BACK}",
+                    Action::New.key()
+                )),
+            ]);
+        }
         let size = if self.selection.as_ref().is_some_and(|s| s.weeks) {
             count(days / 7, "week")
         } else {
@@ -1352,16 +1436,15 @@ impl View {
             ui::badge("VISUAL", ui::FATIGUE),
             Span::styled(
                 format!(
-                    " · {size} selected · {} → {} ",
+                    " {size} · {} → {} ",
                     self.report.date(first).format("%a %d"),
                     self.report.date(last).format("%a %d")
                 ),
                 Style::new().fg(ui::FATIGUE).bold(),
             ),
             Span::raw(format!(
-                " {TEXT} edit · {} yank · {} delete · {} move · {BACK}",
-                Action::Yank.key(),
-                Action::Delete.key(),
+                "· {} new · {TEXT} edit · {YANK} yank · {DELETE} del · {} move · {BACK}",
+                Action::New.key(),
                 Action::Move.key()
             )),
         ])

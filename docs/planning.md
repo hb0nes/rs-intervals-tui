@@ -179,7 +179,7 @@ An exact command wins over a fuzzy match on an operation's name.
 | `:q!` | quit and discard |
 | `:revert` | pick an earlier send and load its reversal as a draft |
 
-`q` and `Ctrl-C` on the dashboard behave like `:q`. A second `Ctrl-C` at the prompt quits.
+`qq` within half a second and `Ctrl-C` on the dashboard behave like `:q`. A second `Ctrl-C` at the prompt quits.
 
 ## 6. What you see
 
@@ -367,7 +367,7 @@ counts both, and `L` on a Tuesday lands on the next Tuesday.
 **1. Draft and delete.** `PlanEvent` in the report, one derivation for plain and drafted, `draft.rs`, `d`,
 `u`, `Ctrl-R`, markers, the draft line, Form by difference, and the quit prompt with discard and stay.
 *Done when:* deleting a workout dims its row and changes the week's load, easy/hard and the Form line;
-`u` restores the exact earlier screen; `q` prompts.
+`u` restores the previous screen and `qq` prompts.
 
 **2. Sending.** `api.rs` on `ureq` for every request, the review sheet, `:w`, `W`, `:wq`, `:q!`, conflicts,
 journal, `:revert`, and `w` in the quit prompt. Remove curl from the README. Confirmed on the
