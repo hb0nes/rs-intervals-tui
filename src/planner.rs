@@ -59,6 +59,7 @@ pub enum Mode {
 pub struct Writing {
     event: PlanEvent,
     pub text: String,
+    pub line: usize,
     /// The step editor to come back to.
     steps: Option<Box<Editor>>,
 }
@@ -66,7 +67,12 @@ pub struct Writing {
 impl Writing {
     pub fn new(event: PlanEvent, steps: Option<Box<Editor>>) -> Self {
         let text = event.to_file();
-        Self { event, text, steps }
+        Self {
+            event,
+            text,
+            steps,
+            line: 1,
+        }
     }
 }
 
@@ -393,7 +399,7 @@ impl View {
                 _ => {}
             },
             Mode::Broken(..) => match key.code {
-                keys::OPEN => {
+                keys::OPEN | keys::LIB_EDIT | keys::LIB_BULK => {
                     if let Mode::Broken(writing, _) = std::mem::take(&mut self.mode) {
                         self.writing = Some(*writing);
                     }
@@ -599,7 +605,7 @@ impl View {
                 return;
             }
         };
-        let problem = match event.read_file(&text, &self.base.zones) {
+        let (line, problem) = match event.read_file(&text, &self.base.zones) {
             Ok(event) if self.report.day_index(event.day()).is_some() => {
                 let Some(steps) = steps else {
                     self.selection = None;
@@ -613,10 +619,18 @@ impl View {
                 self.preview_workout(event);
                 return;
             }
-            Ok(_) => PAST.into(),
-            Err(problem) => problem,
+            Ok(_) => (2, PAST.into()),
+            Err(problem) => (problem.line, problem.to_string()),
         };
-        self.mode = Mode::Broken(Box::new(Writing { event, text, steps }), problem);
+        self.mode = Mode::Broken(
+            Box::new(Writing {
+                event,
+                text,
+                steps,
+                line,
+            }),
+            problem,
+        );
     }
 
     /// Days a movement key stands for in the panel the cursor is in.

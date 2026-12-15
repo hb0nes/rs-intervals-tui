@@ -13,7 +13,7 @@ use ratatui::crossterm::{
 
 /// Opens `text` in `$VISUAL`, `$EDITOR` or `vi`. `None` when nothing was changed or the editor
 /// ended with an error, as `:cq` does.
-fn edit(text: &str) -> io::Result<Option<String>> {
+fn edit(text: &str, line: usize) -> io::Result<Option<String>> {
     let mut file = tempfile::Builder::new()
         .prefix("workout-")
         .suffix(".txt")
@@ -35,7 +35,7 @@ fn edit(text: &str) -> io::Result<Option<String>> {
     let mut syntax = tempfile::Builder::new().suffix(".vim").tempfile()?;
     let command = if vim {
         syntax.write_all(include_bytes!("workout.vim"))?;
-        format!("{editor} -S \"$2\" \"$1\"")
+        format!("{editor} -S \"$2\" \"+$3\" \"$1\"")
     } else {
         format!("{editor} \"$1\"")
     };
@@ -45,6 +45,7 @@ fn edit(text: &str) -> io::Result<Option<String>> {
         .arg("sh")
         .arg(&path)
         .arg(syntax.path())
+        .arg(line.max(1).to_string())
         .env_remove("INTERVALS_API_KEY")
         .status()?;
     if matches!(status.code(), Some(126 | 127)) {
@@ -58,13 +59,14 @@ fn edit(text: &str) -> io::Result<Option<String>> {
 pub fn run(
     terminal: &mut ratatui::DefaultTerminal,
     text: &str,
+    line: usize,
 ) -> io::Result<Result<Option<String>, String>> {
     // Ctrl-C belongs to the editor; it must not take the draft along.
     let ignored = Arc::new(AtomicBool::new(false));
     let guard = signal_hook::flag::register(signal_hook::consts::SIGINT, ignored)?;
     ratatui::try_restore()?;
     terminal.show_cursor()?;
-    let result = edit(text).map_err(|err| err.to_string());
+    let result = edit(text, line).map_err(|err| err.to_string());
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
     terminal.clear()?;

@@ -145,10 +145,35 @@ fn tokens(s: &str) -> Vec<&str> {
     parts
 }
 
-// Align tokens across insertions too. Bound the table for long imported notes.
-pub(crate) fn diff(text: &str, other: &str, color: Color) -> Vec<Span<'static>> {
-    let (a, b) = (tokens(text), tokens(other));
-    let mut changed = vec![true; a.len()];
+// Match unchanged lines first, then compare values between those anchors.
+pub(crate) fn description_diff(text: &str, other: &str, color: Color) -> Vec<Line<'static>> {
+    let (a, b) = (
+        text.lines().collect::<Vec<_>>(),
+        other.lines().collect::<Vec<_>>(),
+    );
+    let mut lines = Vec::new();
+    let (mut left, mut right) = (0, 0);
+    for (i, j) in matches_in_order(&a, &b)
+        .into_iter()
+        .chain([(a.len(), b.len())])
+    {
+        for (offset, line) in a[left..i].iter().enumerate() {
+            let other = b[right..j].get(offset).copied().unwrap_or("");
+            if !line.trim().is_empty() {
+                lines.push(Line::from(diff_tokens(line, other, color)));
+            }
+        }
+        if i < a.len() && !a[i].trim().is_empty() {
+            lines.push(Line::styled(a[i].to_owned(), MUTED));
+        }
+        (left, right) = (i + 1, j + 1);
+    }
+    lines
+}
+
+// Bound the longest common subsequence table for long imported notes.
+fn matches_in_order(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+    let mut anchors = Vec::new();
     let width = b.len() + 1;
     if (a.len() + 1).saturating_mul(width) <= 500_000 {
         let mut common = vec![0usize; (a.len() + 1) * width];
@@ -167,17 +192,29 @@ pub(crate) fn diff(text: &str, other: &str, color: Color) -> Vec<Span<'static>> 
             if a[i - 1] == b[j - 1] {
                 i -= 1;
                 j -= 1;
-                changed[i] = false;
+                anchors.push((i, j));
             } else if common[(i - 1) * width + j] > common[i * width + j - 1] {
                 i -= 1;
             } else {
                 j -= 1;
             }
         }
+        anchors.reverse();
     } else {
         for (i, word) in a.iter().enumerate() {
-            changed[i] = b.get(i) != Some(word);
+            if b.get(i) == Some(word) {
+                anchors.push((i, i));
+            }
         }
+    }
+    anchors
+}
+
+fn diff_tokens(text: &str, other: &str, color: Color) -> Vec<Span<'static>> {
+    let (a, b) = (tokens(text), tokens(other));
+    let mut changed = vec![true; a.len()];
+    for (i, _) in matches_in_order(&a, &b) {
+        changed[i] = false;
     }
     a.into_iter()
         .zip(changed)
@@ -201,7 +238,7 @@ fn details(c: &Change, server: Option<&PlanEvent>) -> Vec<Row> {
             format!("  {side} · "),
             Style::new().fg(color).bold(),
         )];
-        spans.extend(diff(
+        spans.extend(diff_tokens(
             &heading(e),
             &other.map(heading).unwrap_or_default(),
             color,
@@ -209,7 +246,10 @@ fn details(c: &Change, server: Option<&PlanEvent>) -> Vec<Row> {
         rows.push(Row::new(Line::from(spans)).right(format!("{hard} hard")));
         let mut line = Line::raw("    ");
         let other = other.map_or("", |o| o.description.as_str());
-        for token in diff(&e.description, other, color) {
+        for token in description_diff(&e.description, other, color)
+            .into_iter()
+            .flat_map(|row| row.spans.into_iter().chain([Span::raw("\n")]))
+        {
             for ch in token.content.chars() {
                 if ch == '\n' || line.width() >= 68 {
                     if line.width() > 4 {
@@ -250,9 +290,10 @@ fn details(c: &Change, server: Option<&PlanEvent>) -> Vec<Row> {
 fn review_highlights_editable_values_and_preserves_unchanged_lines() {
     let old = "2x\n- 12m 94-96% Pace\n- 30s recovery";
     let new = "3x\n- 10m 94-98% Pace\n- 1m easy\n- 30s recovery";
-    let spans = diff(new, old, EASY);
-    let bright = spans
+    let lines = description_diff(new, old, EASY);
+    let bright = lines
         .iter()
+        .flat_map(|l| &l.spans)
         .filter(|s| s.style.fg == Some(EASY))
         .map(|s| s.content.as_ref())
         .collect::<Vec<_>>();

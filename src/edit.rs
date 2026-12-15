@@ -10,7 +10,7 @@ use crate::{
     planner::{Job, PAST, Writing, count, letter},
     sheet,
     ui::{EASY, HARD, TINT},
-    workout::{self, PlanEvent},
+    workout::{self, FileError, PlanEvent},
 };
 use ratatui::{
     buffer::Buffer,
@@ -21,6 +21,39 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use std::collections::BTreeSet;
+
+fn duration(before: f64, after: f64) -> String {
+    let a = before.round() as u64;
+    let b = after.round() as u64;
+    let format = if a.is_multiple_of(60) && b.is_multiple_of(60) {
+        clock
+    } else {
+        crate::detail::clock_long
+    };
+    if a == b {
+        format(after)
+    } else {
+        format!("{} → {}", format(before), format(after))
+    }
+}
+
+#[test]
+fn change_preview_preserves_unchanged_steps_after_an_insertion() {
+    let before = "Warmup\n- 12m 70% Pace\n\n4x\n- 6m 94% Pace\n- 1m 60% Pace";
+    let after = before.replace("4x", "- 1m 80% Pace\n\n4x");
+    let lines = sheet::description_diff(&after, before, EASY);
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[4].to_string(), "- 6m 94% Pace");
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(
+            line.spans.iter().any(|s| s.style.fg == Some(EASY)),
+            i == 2,
+            "{line:?}"
+        );
+    }
+    assert_eq!(duration(1800., 1815.), "30:00 → 30:15");
+    assert_eq!(duration(1800., 1800.), "30m");
+}
 
 enum Target {
     Calendar {
@@ -36,8 +69,16 @@ pub struct Review {
     pub current: Vec<PlanEvent>,
     pub at: usize,
     preview: Preview,
-    retry: Option<String>,
+    retry: Option<(String, usize)>,
     pub problem: Option<String>,
+}
+
+fn section_line(text: &str, index: usize) -> usize {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("### workout "))
+        .nth(index)
+        .map_or(1, |(i, _)| i + 1)
 }
 
 impl Review {
@@ -95,22 +136,30 @@ impl Review {
 
     pub fn writing(&self) -> Writing {
         let mut writing = Writing::new(self.current[0].clone(), None);
-        writing.text = self.retry.clone().unwrap_or_else(|| {
+        if let Some((text, line)) = &self.retry {
+            writing.text = text.clone();
+            writing.line = *line;
+            return writing;
+        }
+        let text = {
             let file = if matches!(self.target, Target::Calendar { .. }) {
                 PlanEvent::to_file
             } else {
                 PlanEvent::template_file
             };
             if self.current.len() == 1 {
-                return file(&self.current[0]);
+                file(&self.current[0])
+            } else {
+                self.current
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| format!("### workout {}\n{}", i + 1, file(e)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
-            self.current
-                .iter()
-                .enumerate()
-                .map(|(i, e)| format!("### workout {}\n{}", i + 1, file(e)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+        };
+        writing.line = section_line(&text, self.at);
+        writing.text = text;
         writing
     }
 
@@ -127,17 +176,23 @@ impl Review {
                 return false;
             }
         };
-        let parsed = if matches!(self.target, Target::Calendar { .. }) {
-            workout::read_sections(&text, &self.current, &report.zones, true).and_then(|events| {
-                if events.iter().all(|e| report.day_index(e.day()).is_some()) {
-                    Ok(events)
-                } else {
-                    Err(PAST.into())
+        let calendar = matches!(self.target, Target::Calendar { .. });
+        let parsed = workout::read_sections(&text, &self.current, &report.zones, calendar)
+            .and_then(|events| {
+                if calendar
+                    && let Some(i) = events
+                        .iter()
+                        .position(|e| report.day_index(e.day()).is_none())
+                {
+                    let date = if events.len() == 1 {
+                        2
+                    } else {
+                        section_line(&text, i) + 2
+                    };
+                    return Err(FileError::new(i, date, PAST));
                 }
-            })
-        } else {
-            workout::read_sections(&text, &self.current, &report.zones, false)
-        };
+                Ok(events)
+            });
         match parsed {
             Ok(events) => {
                 self.preview.reset();
@@ -151,8 +206,10 @@ impl Review {
                 self.problem = None;
             }
             Err(err) => {
-                self.problem = Some(err);
-                self.retry = Some(text);
+                self.preview.reset();
+                self.at = err.row;
+                self.problem = Some(format!("Workout {} · {err}", err.row + 1));
+                self.retry = Some((text, err.line));
             }
         }
         false
@@ -165,16 +222,15 @@ impl Review {
         match &self.target {
             Target::Calendar { original, locked } => {
                 let total =
-                    |events: &[PlanEvent]| clock(events.iter().map(|e| e.metrics.secs).sum());
+                    |events: &[PlanEvent]| events.iter().map(|e| e.metrics.secs).sum::<f64>();
                 let skipped = if *locked == 0 {
                     String::new()
                 } else {
                     format!(" · {locked} locked")
                 };
                 format!(
-                    "{} → {}{skipped} · {BATCH_STEPS} steps · {RESET_ROW} reset row",
-                    total(original),
-                    total(&self.current)
+                    "{} total{skipped} · {BATCH_STEPS} steps · {RESET_ROW} reset row",
+                    duration(total(original), total(&self.current))
                 )
             }
             Target::Copies(_) => "Creates new templates. Originals stay in place.".into(),
@@ -184,15 +240,18 @@ impl Review {
         }
     }
 
-    pub fn draw(&self, buf: &mut Buffer, area: Rect) {
+    fn headings(&self, width: u16) -> (String, String) {
         let n = self.current.len();
+        let changed = self.changed();
+        if let Some((_, line)) = &self.retry {
+            return (
+                format!("Fix workout {} of {n}", self.at + 1),
+                format!("{LIB_EDIT} fix line {line} · {BACK} cancel"),
+            );
+        }
         let (title, action) = match &self.target {
             Target::Calendar { .. } => (
-                format!(
-                    "Update {} · {} changed",
-                    count(n, "workout"),
-                    self.changed()
-                ),
+                format!("Update {} · {} changed", count(n, "workout"), changed),
                 format!("{OPEN} apply to draft"),
             ),
             Target::Copies(paste) => (
@@ -203,16 +262,34 @@ impl Review {
                 format!(
                     "Update {} · {} changed",
                     count(n, "library template"),
-                    self.changed()
+                    changed
                 ),
                 format!("{OPEN} save changes"),
             ),
         };
-        let keys = if self.retry.is_some() {
-            format!("{LIB_EDIT} fix text · {BACK} cancel")
-        } else {
-            format!("{ROW_DOWN}/{ROW_UP} inspect · {LIB_EDIT} edit · {action} · {BACK} cancel")
-        };
+        let room = width.min(80).saturating_sub(6) as usize;
+        let mut keys = format!("{LIB_EDIT} edit · {action} · {BACK} cancel");
+        let inspect = format!("{ROW_DOWN}/{ROW_UP} inspect · ");
+        let jump = format!("{PREV_CHANGE}/{NEXT_CHANGE} changed · ");
+        if n > 1 && inspect.chars().count() + keys.chars().count() <= room {
+            if changed > 1
+                && inspect.chars().count() + jump.chars().count() + keys.chars().count() <= room
+            {
+                keys.insert_str(0, &jump);
+            }
+            keys.insert_str(0, &inspect);
+        } else if keys.chars().count() > room {
+            keys = format!("{LIB_EDIT} edit · {action} · {BACK}");
+        }
+        (title, keys)
+    }
+
+    pub fn draw(&self, buf: &mut Buffer, area: Rect) {
+        let n = self.current.len();
+        let (title, keys) = self.headings(area.width);
+        if area.width <= 80 && area.height <= 36 {
+            ratatui::widgets::Clear.render(area, buf);
+        }
         let inner = sheet::frame(buf, area, (&title, &keys), area.height.min(36));
         let content = Rect::new(
             inner.x + 1,
@@ -221,7 +298,14 @@ impl Review {
             inner.height,
         );
         let (room, preview) = Preview::split(content, n);
-        let start = (self.at + 1).saturating_sub(room);
+        let start = self.at.saturating_sub(room / 2).min(n.saturating_sub(room));
+        if n > room {
+            let counter = Line::styled(format!(" {}/{} ", self.at + 1, n), EASY);
+            Paragraph::new(counter.right_aligned()).render(
+                Rect::new(content.x, inner.y.saturating_sub(1), content.width, 1),
+                buf,
+            );
+        }
         for (i, e) in self.current.iter().enumerate().skip(start).take(room) {
             let r = Rect {
                 y: content.y + (i - start) as u16,
@@ -234,14 +318,10 @@ impl Review {
                 _ if !old.same(e) => "~",
                 _ => " ",
             };
-            let time = if old.metrics.secs == e.metrics.secs {
-                clock(e.metrics.secs)
-            } else {
-                format!("{} → {}", clock(old.metrics.secs), clock(e.metrics.secs))
-            };
+            let time = duration(old.metrics.secs, e.metrics.secs);
             let cursor = if self.at == i { "▶" } else { " " };
             let left = Rect {
-                width: r.width.saturating_sub(time.len() as u16 + 2),
+                width: r.width.saturating_sub(time.chars().count() as u16 + 2),
                 ..r
             };
             let name = self.label(e);
@@ -252,30 +332,60 @@ impl Review {
                 buf.set_style(r, Style::new().bg(TINT).bold());
             }
         }
+        self.draw_preview(buf, preview);
+    }
+
+    fn draw_preview(&self, buf: &mut Buffer, preview: Rect) {
+        if let Some((text, line)) = &self.retry {
+            let start = line.saturating_sub(3);
+            let mut context: Vec<_> = text
+                .lines()
+                .skip(start)
+                .take(5)
+                .enumerate()
+                .map(|(i, s)| {
+                    let number = start + i + 1;
+                    if number == *line {
+                        Line::styled(format!("▶ {number:>3}  {s}"), Style::new().fg(HARD).bold())
+                    } else {
+                        Line::styled(format!("  {number:>3}  {s}"), crate::ui::MUTED)
+                    }
+                })
+                .collect();
+            if *line > text.lines().count() {
+                context.push(Line::styled(format!("▶ {line:>3}  End of file"), HARD));
+            }
+            self.preview.draw(
+                buf,
+                preview,
+                "Fix the highlighted line · nothing applied",
+                context,
+            );
+            return;
+        }
         let old = self.original(self.at);
         let e = &self.current[self.at];
         if old.same(e) {
             self.preview.workout(buf, preview, e, "");
         } else {
             let mut lines = vec![];
+            let same_steps = old.description == e.description;
             for (label, a, b, color) in [("Before", old, e, HARD), ("After", e, old, EASY)] {
                 lines.push(Line::styled(
                     format!("{label} · {}", self.label(a)),
                     Style::new().fg(color).bold(),
                 ));
-                let other: Vec<_> = b.description.lines().collect();
-                for (i, line) in a
-                    .description
-                    .lines()
-                    .enumerate()
-                    .filter(|(_, l)| !l.trim().is_empty())
-                {
-                    lines.push(Line::from(sheet::diff(
-                        line,
-                        other.get(i).copied().unwrap_or(""),
+                if !same_steps {
+                    lines.extend(sheet::description_diff(
+                        &a.description,
+                        &b.description,
                         color,
-                    )));
+                    ));
                 }
+            }
+            if same_steps && !e.description.trim().is_empty() {
+                lines.push(Line::styled("Steps unchanged", crate::ui::MUTED));
+                lines.extend(Preview::steps(e));
             }
             let folder = match &self.target {
                 Target::Calendar { .. } => "Calendar",
@@ -303,7 +413,7 @@ impl Review {
     }
 
     pub fn navigate(&mut self, key: KeyEvent) -> bool {
-        if self.retry.is_some() || self.preview.scroll(key) {
+        if self.preview.scroll(key) || self.retry.is_some() {
             return true;
         }
         if RESET_ROW.matches(key) {
@@ -311,8 +421,27 @@ impl Review {
             return true;
         }
         let n = self.current.len();
+        if NEXT_CHANGE.matches(key) || PREV_CHANGE.matches(key) {
+            let next = NEXT_CHANGE.matches(key);
+            if let Some(i) = (1..=n)
+                .map(|d| {
+                    if next {
+                        (self.at + d) % n
+                    } else {
+                        (self.at + n - d) % n
+                    }
+                })
+                .find(|&i| !self.current[i].same(self.original(i)))
+            {
+                self.at = i;
+                self.problem = None;
+                self.preview.reset();
+            }
+            return true;
+        }
         let code = letter(key.code);
         if matches!(code, keys::ROW_UP | keys::ROW_DOWN) {
+            self.problem = None;
             self.at = (self.at + if code == keys::ROW_DOWN { 1 } else { n - 1 }) % n;
             self.preview.reset();
             return true;
@@ -361,9 +490,18 @@ impl Review {
                 if OPEN.matches(key) {
                     let mut names: BTreeSet<_> =
                         folders[index].workouts.iter().map(|e| &e.name).collect();
-                    if let Some(e) = self.current.iter().find(|e| !names.insert(&e.name)) {
-                        self.problem =
-                            Some(format!("{} already exists · {TEXT} rename copies", e.name));
+                    if let Some((i, e)) = self
+                        .current
+                        .iter()
+                        .enumerate()
+                        .find(|(_, e)| !names.insert(&e.name))
+                    {
+                        self.at = i;
+                        self.preview.reset();
+                        self.problem = Some(format!(
+                            "{} already exists · {LIB_EDIT} rename copies",
+                            e.name
+                        ));
                         return None;
                     }
                     paste.events = std::mem::take(&mut self.current);

@@ -54,6 +54,30 @@ pub struct PlanEvent {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Lines count from one in the editor. Rows index the selected workouts.
+#[derive(Debug)]
+pub struct FileError {
+    pub row: usize,
+    pub line: usize,
+    pub message: String,
+}
+
+impl FileError {
+    pub fn new(row: usize, line: usize, message: impl Into<String>) -> Self {
+        Self {
+            row,
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Line {}: {}", self.line, self.message)
+    }
+}
+
 impl PlanEvent {
     pub fn day(&self) -> NaiveDate {
         self.start.date()
@@ -95,13 +119,13 @@ impl PlanEvent {
     }
 
     /// Reads that file back, or says what is wrong with it.
-    pub fn read_file(&self, file: &str, zones: &Zones) -> Result<Self, String> {
+    pub fn read_file(&self, file: &str, zones: &Zones) -> Result<Self, FileError> {
         let file = file.replace("\r\n", "\n");
         let mut event = self.clone();
         let mut body = None;
         for (i, line) in file.split_inclusive('\n').enumerate() {
             let start = line.as_ptr() as usize - file.as_ptr() as usize + line.len();
-            let wrong = |what: &str| Err(format!("Line {}: {what}", i + 1));
+            let wrong = |what: &str| Err(FileError::new(0, i + 1, what));
             let line = line.trim();
             if line.is_empty() {
                 body = Some((i + 1, &file[start..]));
@@ -120,13 +144,19 @@ impl PlanEvent {
                 _ => return wrong("only name: and date: go above the empty line"),
             }
         }
-        let (above, body) = body.unwrap_or((0, ""));
+        let (above, body) = body.ok_or_else(|| {
+            FileError::new(
+                0,
+                file.lines().count().max(1),
+                "Keep a blank line before the steps",
+            )
+        })?;
         let body = body.strip_suffix('\n').unwrap_or(body);
         if body == self.description.replace("\r\n", "\n") {
             return Ok(event);
         }
         if let Some((line, what)) = Script::parse(body).problem(&self.description) {
-            return Err(format!("Line {}: {what}", above + line + 1));
+            return Err(FileError::new(0, above + line + 1, what));
         }
         Ok(event.with_text(body.into(), zones))
     }
@@ -138,53 +168,75 @@ pub fn read_sections(
     events: &[PlanEvent],
     zones: &Zones,
     calendar: bool,
-) -> Result<Vec<PlanEvent>, String> {
-    let mut text = text.replace("\r\n", "\n");
-    if events.len() == 1 {
-        text.insert_str(0, "### workout 1\n");
-    }
+) -> Result<Vec<PlanEvent>, FileError> {
+    let text = text.replace("\r\n", "\n");
+    let multiple = events.len() > 1;
     let mut parts = text.split("\n### workout ");
-    let mut out = vec![];
-    let broken = || "Keep all ### workout headings in their original order".to_string();
+    let mut out = Vec::with_capacity(events.len());
+    let mut line = 1;
+    let broken = |row, line| {
+        FileError::new(
+            row,
+            line,
+            "Keep all ### workout headings in their original order",
+        )
+    };
     for (i, event) in events.iter().enumerate() {
-        let section = parts.next().ok_or_else(broken)?;
-        let section = if i == 0 {
-            section.strip_prefix("### workout ").ok_or_else(broken)?
+        let section = parts
+            .next()
+            .ok_or_else(|| broken(i, text.lines().count().max(1)))?;
+        let body = if multiple {
+            let header = if i == 0 {
+                section
+                    .strip_prefix("### workout ")
+                    .ok_or_else(|| broken(i, line))?
+            } else {
+                section
+            };
+            let (number, body) = header.split_once('\n').ok_or_else(|| broken(i, line))?;
+            if number != (i + 1).to_string() {
+                return Err(broken(i, line));
+            }
+            line += 1;
+            body
         } else {
             section
         };
-        let (number, body) = section.split_once('\n').ok_or_else(broken)?;
-        if number != (i + 1).to_string() {
-            return Err(broken());
-        }
         let mut lines = body.lines();
-        if !lines.next().is_some_and(|s| s.starts_with("name:"))
-            || (calendar && !lines.next().is_some_and(|s| s.starts_with("date:")))
-            || lines.next() != Some("")
-        {
-            let header = if calendar { "name, date" } else { "name" };
-            return Err(format!("Workout {number} · keep {header} and a blank line"));
+        if !lines.next().is_some_and(|s| s.starts_with("name:")) {
+            return Err(FileError::new(i, line, "Keep the name: field"));
         }
-        let field = body;
+        if calendar && !lines.next().is_some_and(|s| s.starts_with("date:")) {
+            return Err(FileError::new(i, line + 1, "Keep the date: field"));
+        }
+        let blank = line + 1 + usize::from(calendar);
+        if lines.next() != Some("") {
+            return Err(FileError::new(
+                i,
+                blank,
+                "Keep a blank line before the steps",
+            ));
+        }
         let original = if calendar {
             event.to_file()
         } else {
             event.template_file()
         };
-        if field.trim_end() == original.trim_end() {
+        if body.trim_end() == original.trim_end() {
             out.push(event.clone());
-            continue;
+        } else {
+            let edited = event
+                .read_file(body, zones)
+                .map_err(|e| FileError::new(i, line + e.line - 1, e.message))?;
+            if edited.description.trim().is_empty() && !event.description.trim().is_empty() {
+                return Err(FileError::new(i, blank, "Workout has no steps"));
+            }
+            out.push(edited);
         }
-        let edited = event
-            .read_file(field, zones)
-            .map_err(|e| format!("Workout {number} · {e}"))?;
-        if edited.description.trim().is_empty() && !event.description.trim().is_empty() {
-            return Err(format!("Workout {number} has no steps"));
-        }
-        out.push(edited);
+        line += body.matches('\n').count() + 1;
     }
     if parts.next().is_some() {
-        return Err(broken());
+        return Err(broken(events.len().saturating_sub(1), line));
     }
     Ok(out)
 }
@@ -244,7 +296,7 @@ mod tests {
         assert_eq!(edited.description, event.description.replace("12m", "10m"));
         let wrong = |from: &str, to: &str| {
             let result = event.read_file(&file.replace(from, to), &zones);
-            result.map(|_| ()).unwrap_err()
+            result.map(|_| ()).unwrap_err().to_string()
         };
         assert_eq!(
             wrong("12m 94", "12mm 94"),

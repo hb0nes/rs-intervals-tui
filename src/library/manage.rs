@@ -58,7 +58,7 @@ enum State {
     Search,
     Rename(Box<Item>, Input),
     Review(Box<Review>),
-    Create(Option<String>),
+    Create(Option<(String, usize)>),
     Delete(Vec<Item>, usize),
     Sending,
 }
@@ -76,8 +76,8 @@ pub struct Manager {
 }
 
 impl Manager {
-    pub fn listing(&self) -> bool {
-        matches!(self.state, State::List)
+    pub fn can_help(&self) -> bool {
+        matches!(self.state, State::List | State::Review(_))
     }
 
     fn visible(&self, view: &View) -> Vec<Item> {
@@ -267,18 +267,17 @@ impl Manager {
     }
 }
 
-fn create(retry: Option<&str>) -> Writing {
+fn create(retry: Option<&(String, usize)>) -> Writing {
     let event = PlanEvent {
         name: "New run".into(),
         sport: "Run".into(),
         description: crate::steps::STEADY.into(),
         ..Default::default()
     };
-    let text = retry
-        .map(str::to_owned)
-        .unwrap_or_else(|| event.template_file());
+    let (text, line) = retry.cloned().unwrap_or_else(|| (event.template_file(), 1));
     let mut w = Writing::new(event, None);
     w.text = text;
+    w.line = line;
     w
 }
 
@@ -344,11 +343,15 @@ impl View {
                 e
             }
             res => {
-                m.notice = Some(
-                    res.err()
-                        .unwrap_or_else(|| "Keep a name and at least one step".into()),
-                );
-                *retry = Some(text);
+                let (line, message) = match res {
+                    Err(e) => (e.line, e.to_string()),
+                    Ok(e) => (
+                        if e.name.trim().is_empty() { 1 } else { 3 },
+                        "Keep a name and a description without a date".into(),
+                    ),
+                };
+                m.notice = Some(message);
+                *retry = Some((text, line));
                 return;
             }
         };
@@ -439,8 +442,8 @@ impl View {
                 }
             }
             State::Create(retry) => {
-                if LIB_EDIT.matches(key) || OPEN.matches(key) {
-                    self.writing = Some(create(retry.as_deref()));
+                if LIB_EDIT.matches(key) || LIB_BULK.matches(key) || OPEN.matches(key) {
+                    self.writing = Some(create(retry.as_ref()));
                 }
             }
             State::Delete(items, at) => {

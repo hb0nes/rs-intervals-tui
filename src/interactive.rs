@@ -186,7 +186,7 @@ impl View {
                 Mode::Normal | Mode::Review(_) | Mode::Carry(_) | Mode::Week(_) | Mode::Propose(_)
             ) || matches!(&self.mode,Mode::Steps(s) if !s.typing())
                 || matches!(&self.mode, Mode::Batch(b) if b.editor.as_ref().is_none_or(|e| !e.typing()))
-                || matches!(&self.mode, Mode::Manage(m) if m.listing()))
+                || matches!(&self.mode, Mode::Manage(m) if m.can_help()))
         {
             self.help = Some(Default::default());
             return true;
@@ -778,12 +778,13 @@ impl View {
                 ACCENT,
                 match self.focus {
                     0 => format!(
-                        "{OPEN} days  {} new  {} library  {COMMAND}",
+                        "{OPEN} days {} edit {} new {} library {COMMAND}",
+                        crate::palette::Action::Text.key(),
                         crate::palette::Action::New.key(),
                         crate::palette::Action::Manage.key()
                     ),
                     DAYS => format!(
-                        "{} edit  {} steps  {NAME} name  {} new  {} library  {COMMAND}",
+                        "{} edit {} steps {NAME} name {} new {} library {COMMAND}",
                         crate::palette::Action::Text.key(),
                         crate::palette::Action::Steps.key(),
                         crate::palette::Action::New.key(),
@@ -820,7 +821,11 @@ impl View {
             mode,
             role,
             format!(" {panel}{date} "),
-            format!(" {hints} · {HELP} · {state}"),
+            if self.on_dashboard() && self.focus <= DAYS {
+                format!(" {hints} {HELP} · {state}")
+            } else {
+                format!(" {hints} · {HELP} · {state}")
+            },
         )
     }
 
@@ -1121,7 +1126,7 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
         let mut dirty = true;
         loop {
             if let Some(writing) = view.writing.take() {
-                let result = external::run(&mut terminal, &writing.text)?;
+                let result = external::run(&mut terminal, &writing.text, writing.line)?;
                 view.written(writing, result);
                 dirty = true;
             }
@@ -2094,6 +2099,10 @@ mod tests {
                 ] {
                     assert!(review.contains(label), "{label} in {review}");
                 }
+                if !calendar {
+                    assert!(review.contains("Steps unchanged"));
+                    assert_eq!(review.matches("intensity=warmup").count(), 1);
+                }
                 type_keys(&mut v, "jue");
                 let w = v.writing.take().unwrap();
                 assert_eq!(w.text.matches("name: Revised ").count(), 2);
@@ -2116,6 +2125,61 @@ mod tests {
                 assert!(!original.text.contains("Revised"));
                 assert_eq!(original.text.matches("### workout").count(), 3);
             }
+        }
+    }
+
+    #[test]
+    fn bulk_edit_reopens_at_the_error_then_follows_changes_across_untouched_rows() {
+        for selection in ["bvjje", "\nvlle"] {
+            let mut v = library_week();
+            type_keys(&mut v, selection);
+            let w = v.writing.take().unwrap();
+            let mut rows = w
+                .text
+                .split("### workout ")
+                .skip(1)
+                .map(|s| format!("### workout {s}"))
+                .collect::<Vec<_>>();
+            for i in [0, 2] {
+                rows[i] = rows[i].replace("name: ", "name: Revised ");
+            }
+            let valid = rows.concat();
+            rows[2] = rows[2]
+                .lines()
+                .map(|line| {
+                    if line.starts_with("name:") {
+                        "name: "
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let invalid = rows.concat().replace('\n', "\r\n");
+            let line = invalid.lines().position(|s| s == "name: ").unwrap() + 1;
+            v.written(w, Ok(Some(invalid.clone())));
+            let review = draw(&v);
+            assert!(review.contains(&format!("fix line {line}")), "{review}");
+            assert!(review.contains(&format!("▶ {line:>3}  name:")));
+            type_keys(&mut v, "\ne");
+            assert!(v.draft.changes.is_empty() && v.job.is_none());
+            let w = v.writing.take().unwrap();
+            assert_eq!(w.line, line);
+            assert_eq!(w.text, invalid);
+            v.written(w, Ok(Some(valid.clone())));
+            assert!(draw(&v).contains("2 changed"));
+            let third = valid.lines().position(|s| s == "### workout 3").unwrap() + 1;
+            for (input, expected) in [("]e", third), ("]e", 1), ("[e", third)] {
+                type_keys(&mut v, input);
+                let w = v.writing.take().unwrap();
+                assert_eq!(w.line, expected);
+                assert_eq!(w.text, valid);
+                v.written(w, Ok(None));
+            }
+            type_keys(&mut v, "?");
+            assert!(v.help.is_some());
+            type_keys(&mut v, "\x1b\x1b");
+            assert!(v.draft.changes.is_empty() && v.job.is_none());
         }
     }
 

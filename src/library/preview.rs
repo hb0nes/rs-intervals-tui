@@ -89,13 +89,17 @@ impl Preview {
             event.name,
             clock(event.metrics.secs)
         );
+        self.draw(buf, area, &title, Self::steps(event));
+    }
+
+    pub fn steps(event: &PlanEvent) -> Vec<Line<'_>> {
         let mut lines: Vec<_> = event
             .description
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
-                if !s.starts_with('-') {
+                if !s.starts_with(['-', '*']) {
                     return Line::styled(s, Style::new().fg(ORANGE).bold());
                 }
                 Line::from(
@@ -119,6 +123,6 @@ impl Preview {
         if lines.is_empty() {
             lines.push(Line::styled("No structured steps", MUTED));
         }
-        self.draw(buf, area, &title, lines);
+        lines
     }
 }

@@ -293,9 +293,12 @@ description. An unchanged file or a non-zero exit (`:cq`) changes nothing.
 Multiple workouts share a buffer with numbered headings in a fixed order. With an active
 selection, `Enter` also opens the editor. Library templates omit the date.
 
-Use `:wq` to review the changes. Inspect each workout with `j`/`k`, scroll with
-`Ctrl-D`/`Ctrl-U`, reset one row with `u`, reopen the buffer with `e` or cancel with
-`Esc`. On the calendar, `s` opens the current row in the step editor. Press `Enter` to
+Use `:wq` to review the changes. Inspect each workout with `j`/`k`, jump between changed
+workouts with `[`/`]`, scroll with `Ctrl-D`/`Ctrl-U`, reset one row with `u` or cancel
+with `Esc`. Press `e` to revise the full file. Vim starts on the selected section or the
+line that failed validation. Line numbers count from the top of the file.
+
+On the calendar, `s` opens the current row in the step editor. Press `Enter` to
 apply the calendar edits to the draft in one undo step. In the library, `Enter` saves
 directly to Intervals.icu.
 
