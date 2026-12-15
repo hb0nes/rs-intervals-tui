@@ -43,6 +43,7 @@ pub enum Mode {
     Propose(Proposal),
     Week(OtherWeek),
     Compare(crate::compare::Compare),
+    Build(Box<crate::block::Builder>),
     Review(Review),
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
@@ -300,6 +301,7 @@ impl View {
                 self.mode,
                 Mode::Propose(_)
                     | Mode::Carry(_)
+                    | Mode::Build(_)
                     | Mode::Compare(_)
                     | Mode::Week(_)
                     | Mode::Review(_)
@@ -375,6 +377,7 @@ impl View {
                 _ => type_into(input, key),
             },
             Mode::Propose(_) => self.press_proposal(key),
+            Mode::Build(_) => self.press_block(key),
             Mode::Compare(_) => self.press_compare(key),
             Mode::Week(_) => self.press_week(key),
             Mode::Pick(_) => self.press_picker(key),
@@ -916,6 +919,7 @@ impl View {
                 }
             }
             Action::Progress => self.propose(Kind::Progress),
+            Action::Build => self.build_block(),
             Action::Compare => self.compare(),
             Action::Swap => self.pick_week(false),
             Action::CopyTo => self.pick_week(true),
@@ -1412,6 +1416,10 @@ impl View {
                     Span::raw(operations::footer(&self.mode)),
                 ]));
             }
+            Mode::Build(b) => lines.push(Line::from(vec![
+                ui::badge("BLOCK", ui::PLAN),
+                Span::raw(b.footer()),
+            ])),
             Mode::Compare(c) => lines.push(Line::from(vec![
                 ui::badge("COMPARE", ui::PLAN),
                 Span::raw(c.footer()),
@@ -1523,6 +1531,7 @@ impl View {
             Mode::Review(review) => self.draw_review(review, buf, area),
             Mode::Command(palette) => palette.draw(buf, area),
             Mode::Propose(proposal) => self.draw_proposal(proposal, buf, area),
+            Mode::Build(b) => b.draw(self, buf, area),
             Mode::Compare(c) => c.draw(self, buf, area),
             Mode::Week(pick) => self.draw_weeks(pick, buf, area),
             Mode::Pick(picker) => self.draw_picker(picker, buf, area),

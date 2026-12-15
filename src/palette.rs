@@ -37,6 +37,7 @@ pub enum Action {
     Progress,
     Adjust(Adjustment),
     Compare,
+    Build,
     Swap,
     CopyTo,
     Move,
@@ -75,7 +76,7 @@ const fn op(name: &'static str, keys: &'static str, needs: Needs, action: Action
     }
 }
 
-const OPERATIONS: [Operation; 24] = [
+const OPERATIONS: [Operation; 25] = [
     op("new workout", "o", Needs::Plan, Action::New),
     op("blank workout", "O", Needs::Plan, Action::Blank),
     op("manage workout library", "b", Needs::Plan, Action::Manage),
@@ -104,6 +105,12 @@ const OPERATIONS: [Operation; 24] = [
         Action::Adjust(Adjustment::Reps(-1)),
     ),
     op("progress", "", Needs::Plan, Action::Progress),
+    op(
+        "build training block",
+        "B :block",
+        Needs::Plan,
+        Action::Build,
+    ),
     op("compare weeks", "c :compare", Needs::Plan, Action::Compare),
     op("swap with week", "", Needs::Plan, Action::Swap),
     op("copy to week", ":cpwk", Needs::Plan, Action::CopyTo),

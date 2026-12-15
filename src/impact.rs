@@ -59,6 +59,7 @@ impl View {
             }
             Mode::Propose(p) => self.report.day_index(p.day())? / 7,
             Mode::Week(p) => p.at,
+            Mode::Build(b) => b.target(),
             Mode::Steps(_) | Mode::Carry(_) | Mode::Pick(_) => self.day / 7,
             _ => return None,
         };

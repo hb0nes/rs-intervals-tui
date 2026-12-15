@@ -188,6 +188,7 @@ impl View {
                     | Mode::Carry(_)
                     | Mode::Week(_)
                     | Mode::Compare(_)
+                    | Mode::Build(_)
                     | Mode::Propose(_)
             ) || matches!(&self.mode,Mode::Steps(s) if !s.typing())
                 || matches!(&self.mode, Mode::Batch(b) if b.editor.as_ref().is_none_or(|e| !e.typing()))
@@ -2724,6 +2725,65 @@ mod tests {
         assert_eq!(v.report.weeks[6].plan.show_load(), load);
         type_keys(&mut v, "\x1bu");
         assert!(v.draft.changes.is_empty());
+    }
+
+    #[test]
+    fn block_builds_from_one_week_deloads_and_undoes_in_one_step() {
+        let mut r = Report::empty(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), 4);
+        r.zones.threshold = Some(3.125);
+        r.events = crate::adjust::tests::big_week();
+        let mut v = View::new(r.drafted(&Default::default()), Settings::default());
+        v.go(28);
+        let original = plans(&v);
+        type_keys(&mut v, ":block\n");
+        assert!(draw(&v).contains("Deload"));
+        assert!(v.report.weeks[7].plan.load > v.report.weeks[8].plan.load);
+        assert!(v.draft.changes.is_empty());
+        type_keys(&mut v, "jjljjl\n");
+        assert!(draw(&v).contains("Review block"));
+        assert!(
+            draw(&v).contains("4x8m") && draw(&v).contains("Easy 50m"),
+            "{}",
+            draw(&v)
+        );
+        type_keys(&mut v, "lll");
+        let light = v.report.weeks[8].plan.load;
+        assert!(light < v.report.weeks[7].plan.load);
+        type_keys(&mut v, "\n");
+        assert_eq!(v.draft.changes.len(), 28);
+        assert_eq!(v.report.weeks[8].plan.load, light);
+        let hard = v.planned(v.report.calendar[36].plans[0].key).unwrap();
+        assert!(hard.description.contains("4x\n- 8m 95-97% Pace"));
+        type_keys(&mut v, "u");
+        assert_eq!(plans(&v), original);
+        type_keys(&mut v, "B\x1b");
+        assert_eq!(plans(&v), original);
+    }
+
+    #[test]
+    fn block_excludes_occupied_weeks_until_marked_and_respects_the_loaded_window() {
+        let mut v = big_week();
+        type_keys(&mut v, "yjp");
+        v.go(42);
+        let before = plans(&v);
+        type_keys(&mut v, "B");
+        let text = draw(&v);
+        assert!(
+            text.contains("+existing") && text.contains("Build 1") && !text.contains("Build 2"),
+            "{text}"
+        );
+        type_keys(&mut v, "\n");
+        assert!(!draw(&v).contains("+existing"));
+        type_keys(&mut v, "\x1b\x1bB");
+        assert_eq!(v.report.weeks[7].plan.count, 7);
+        assert_eq!(v.report.weeks[8].plan.count, 7);
+        type_keys(&mut v, "jjjjjj ");
+        assert_eq!(v.report.weeks[7].plan.count, 14);
+        type_keys(&mut v, "\n\x1b\x1b");
+        assert_eq!(plans(&v), before);
+        v.go(56);
+        type_keys(&mut v, "B");
+        assert!(footer(&v).contains("No future week"));
     }
 
     #[test]

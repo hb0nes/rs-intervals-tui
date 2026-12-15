@@ -102,6 +102,32 @@ pub fn scale(event: &PlanEvent, percent: u32, shorter: bool, zones: &Zones) -> P
     })
 }
 
+/// Progress the main timed step of an easy run or the counts of work sets.
+pub fn build(event: &PlanEvent, minutes: u32, reps: u32, zones: &Zones) -> PlanEvent {
+    let script = Script::parse(&event.description);
+    if script.blocks.iter().any(has_work) {
+        return Adjustment::Reps(reps as i32).apply(event, zones);
+    }
+    if is_recovery(event) || event.metrics.zones[2..].iter().any(|&t| t > 0.) {
+        return event.clone();
+    }
+    let longest = script
+        .blocks
+        .iter()
+        .flat_map(|b| &b.steps)
+        .filter(|p| p.role == Role::Steady && matches!(p.size, Size::Secs(_)))
+        .max_by_key(|p| p.size.weight());
+    let Some(piece) = longest else {
+        return event.clone();
+    };
+    let mut next = script.clone();
+    next.put_size(piece, piece.size.plus(minutes as i32, 60, 0.));
+    PlanEvent {
+        name: follow(&event.name, &script, &next),
+        ..event.with_text(next.text(), zones)
+    }
+}
+
 /// One notch per step up: reps of 4 minutes or less gain a rep, longer ones a minute each, and
 /// easy runs 5 minutes.
 pub fn progress(event: &PlanEvent, notches: i32, zones: &Zones) -> PlanEvent {

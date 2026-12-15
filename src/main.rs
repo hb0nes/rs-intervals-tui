@@ -1,6 +1,7 @@
 mod adjust;
 mod api;
 mod batch;
+mod block;
 mod compare;
 mod daily;
 mod data;
