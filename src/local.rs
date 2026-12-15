@@ -12,6 +12,8 @@ pub struct Local {
     links: Vec<Link>,
     #[serde(skip)]
     pub dirty: bool,
+    #[serde(default)]
+    pub library: Vec<crate::library::history::Entry>,
 }
 
 #[derive(Serialize, Deserialize)]

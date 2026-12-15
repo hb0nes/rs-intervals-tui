@@ -1,5 +1,6 @@
 //! The Intervals.icu workout library: planning from its templates, and saving workouts to it.
 
+pub mod history;
 pub mod manage;
 mod preview;
 use crate::keys;

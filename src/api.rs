@@ -203,10 +203,40 @@ impl Api {
             .collect())
     }
 
+    #[cfg(test)]
     pub fn manage(&self, change: &crate::library::manage::Change, zones: &Zones) -> Result<String> {
+        self.manage_tracked(change, zones, &mut Vec::new())
+    }
+
+    pub fn manage_tracked(
+        &self,
+        change: &crate::library::manage::Change,
+        zones: &Zones,
+        confirmed: &mut Vec<crate::library::history::Record>,
+    ) -> Result<String> {
         use crate::library::manage::Change;
         let library = self.library(zones)?;
         let items: Vec<_> = match change {
+            Change::Restore(items) => {
+                crate::library::history::check_restore(items, &library)?;
+                for (i, item) in items.iter().enumerate() {
+                    self.save(&Saving {
+                        event: item.event.clone(),
+                        place: Place::Folder(item.folder),
+                    })
+                    .with_context(|| {
+                        format!(
+                            "Restored {i}/{} · check {} before retrying",
+                            items.len(),
+                            item.event.name
+                        )
+                    })?;
+                }
+                return Ok(format!(
+                    "Restored {}",
+                    crate::planner::count(items.len(), "template")
+                ));
+            }
             Change::Remove(items) => items.iter().collect(),
             Change::Update(pairs) => {
                 for (item, event) in pairs {
@@ -240,6 +270,7 @@ impl Api {
             ids.push(id);
         }
         match change {
+            Change::Restore(_) => unreachable!(),
             Change::Update(pairs) => {
                 for (i, (item, event)) in pairs.iter().enumerate() {
                     let path = format!("athlete/0/workouts/{}", ids[i]);
@@ -254,6 +285,7 @@ impl Api {
                         pairs.len(),
                         item.event.name
                     );
+                    confirmed.push((item.clone(), Some(event.clone())));
                 }
                 Ok(format!(
                     "Saved {}",
@@ -269,6 +301,7 @@ impl Api {
                         ids.len(),
                         items[i].event.name
                     );
+                    confirmed.push((items[i].clone(), None));
                 }
                 Ok(format!("Deleted {} templates", ids.len()))
             }
@@ -676,6 +709,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recovering_deleted_templates_only_creates_in_the_original_folder() {
+        use crate::library::manage::{Change as Task, Item};
+        let (api, log) = stub(|request, _| match request {
+            "GET folders" => (
+                200,
+                json!([{"id":7,"type":"FOLDER","name":"Runs","children":[{"id":42,"type":"Run","name":"Taken"}]}]),
+            ),
+            "POST workouts" => (200, json!({"id":81})),
+            _ => (404, json!({})),
+        });
+        let restore = |name: &str| {
+            Task::Restore(vec![Item {
+                folder: 7,
+                name: "Runs".into(),
+                event: event(1, 4, name),
+            }])
+        };
+        let zones = Zones::default();
+        assert!(api.manage(&restore("Taken"), &zones).is_err());
+        api.manage(&restore("Long"), &zones).unwrap();
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].0, "POST workouts");
+        assert_eq!(calls[2].1["folder_id"], 7);
+        assert!(calls[2].1.get("id").is_none());
+    }
+
+    #[test]
     fn bulk_template_edit_checks_every_original_and_reports_partial_updates() {
         use crate::library::manage::{Change as Task, Item};
         let zones = Zones::default();
@@ -714,7 +775,9 @@ pub(crate) mod tests {
             stale[1].0.event.updated = Some("older".into());
             assert!(api.manage(&Task::Update(stale), &zones).is_err());
             assert!(log.lock().unwrap().iter().all(|(r, _)| r == "GET folders"));
-            let result = api.manage(&Task::Update(pairs), &zones);
+            let mut confirmed = vec![];
+            let result = api.manage_tracked(&Task::Update(pairs), &zones, &mut confirmed);
+            assert_eq!(confirmed.len(), if status == 409 { 1 } else { 2 });
             if status == 409 {
                 assert!(
                     result

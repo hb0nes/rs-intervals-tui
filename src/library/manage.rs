@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Item {
     pub folder: i64,
     pub name: String,
@@ -15,6 +15,7 @@ pub struct Item {
 }
 pub enum Change {
     Remove(Vec<Item>),
+    Restore(Vec<Item>),
     Update(Vec<(Item, PlanEvent)>),
 }
 #[derive(Default)]
@@ -60,6 +61,7 @@ enum State {
     Review(Box<Review>),
     Create(Option<(String, usize)>),
     Delete(Vec<Item>, usize),
+    History(history::Browser),
     Sending,
 }
 #[derive(Default)]
@@ -77,7 +79,10 @@ pub struct Manager {
 
 impl Manager {
     pub fn can_help(&self) -> bool {
-        matches!(self.state, State::List | State::Review(_))
+        matches!(
+            self.state,
+            State::List | State::Review(_) | State::History(_)
+        )
     }
 
     fn visible(&self, view: &View) -> Vec<Item> {
@@ -126,13 +131,16 @@ impl Manager {
     pub fn footer(&self) -> Line<'static> {
         let text = match &self.state {
             State::List => format!(
-                "{PICK_J}/{PICK_K} move · {LIB_RANGE} range · {LIB_MARKS} mark · {LIB_ALL} all · {LIB_SEARCH} search · {HELP} help"
+                "{PICK_J}/{PICK_K} move · {LIB_RANGE}/{LIB_MARKS} mark · {LIB_ALL} all · {LIB_SEARCH} search · {LIB_HISTORY} history · {HELP}"
             ),
             State::Review(review) => review.footer(),
             State::Search => format!("{OPEN} finish search · {BACK} clear"),
             State::Rename(..) => format!("{OPEN} review · {BACK} cancel"),
             State::Create(..) => format!("{LIB_EDIT} fix text · {BACK} cancel"),
-            State::Delete(..) => "Deletion is permanent. Calendar workouts stay in place.".into(),
+            State::Delete(..) => {
+                format!("{LIB_HISTORY} history can restore copies · Calendar stays unchanged")
+            }
+            State::History(h) => h.footer(),
             State::Sending => "Updating library…".into(),
         };
         Line::from(vec![
@@ -143,6 +151,9 @@ impl Manager {
     pub fn draw(&self, view: &View, buf: &mut Buffer, area: Rect) {
         if let State::Review(review) = &self.state {
             return review.draw(buf, area);
+        }
+        if let State::History(h) = &self.state {
+            return h.draw(&view.local.library, buf, area);
         }
         if let State::Delete(items, at) = &self.state {
             let rows: Vec<_> = items
@@ -385,6 +396,21 @@ impl View {
         if matches!(m.state, State::Sending) {
             return;
         }
+        if let State::History(h) = &mut m.state {
+            match h.press(
+                key,
+                &self.local.library,
+                self.library.as_deref().unwrap_or_default(),
+            ) {
+                history::Action::Close => m.state = State::List,
+                history::Action::Send(change) => {
+                    m.state = State::Sending;
+                    self.job = Some(Job::Manage(change));
+                }
+                history::Action::Stay => {}
+            }
+            return;
+        }
         if matches!(code, keys::BACK) || STOP.matches(key) {
             match m.state {
                 State::List if !m.marks.is_empty() => m.clear_marks(),
@@ -504,6 +530,13 @@ impl View {
                     _ if self.fetch != Refresh::Idle => {
                         m.notice = Some(format!("{REFRESH} reload library before editing"))
                     }
+                    keys::LIB_HISTORY => {
+                        if self.local.library.is_empty() {
+                            m.notice = Some("No saved edits or deletions yet".into());
+                        } else {
+                            m.state = State::History(history::Browser::default());
+                        }
+                    }
                     keys::LIB_RANGE if n > 0 => {
                         let was_range = m.anchor.is_some();
                         m.clear_marks();
@@ -602,7 +635,7 @@ impl View {
                     _ => {}
                 }
             }
-            State::Sending => {}
+            State::Sending | State::History(_) => {}
         }
     }
 

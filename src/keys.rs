@@ -157,6 +157,7 @@ shortcuts! {
     Library [LIB_ADD = Char('o'), LIB_EDIT = Char('e'), LIB_DELETE = Char('d')] "create / edit / review deletion" "";
     Library [LIB_APPEND = Char('a'), LIB_INSERT = Char('i'), LIB_CHANGE = Char('c')] "append / insert / clear name" "";
     Library [LIB_YANK = Char('y'), LIB_PASTE = Char('p')] "yank current or marked / paste copies" "";
+    Library [LIB_HISTORY = Char('u')] "review library history / undo" "";
     Library [LIB_CONFIRM = Char('D')] "confirm reviewed deletion" "";
     Library [LIB_RANGE = Char('v'), LIB_MARKS = Char('V')] "select range / start individual marks" "";
     Library [LIB_MARK = Char(' ')] "toggle one template" "";

@@ -1010,8 +1010,8 @@ enum Message {
     Progress(usize),
     Sent(Sent),
     Library(Result<Vec<Folder>, String>),
-    Saved(Result<(), String>),
-    Managed(Result<String, String>),
+    Saved(Result<(), String>, Vec<crate::library::history::Record>),
+    Managed(Result<String, String>, Vec<crate::library::history::Record>),
 }
 
 /// Starts the work the view asked for.
@@ -1035,10 +1035,18 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
         });
     }
     let Some(job) = view.job.take() else { return };
+    let replacement = match &job {
+        Job::Save(saving) => crate::library::history::replacement(
+            view.library.as_deref().unwrap_or_default(),
+            saving,
+        ),
+        _ => None,
+    };
     let athlete = view.base.athlete.clone();
     let zones = view.base.zones.clone();
     let (api, sender) = (api.clone(), sender.clone());
     thread::spawn(move || {
+        let mut confirmed = vec![];
         let message = match job {
             Job::Check(id, changes) => {
                 let result = api.conflicts(&changes, &zones);
@@ -1047,12 +1055,24 @@ fn start(view: &mut View, api: &Arc<Api>, sender: &mpsc::Sender<Message>) {
             Job::PasteTemplates(paste) => Message::Managed(
                 api.paste_templates(&paste, &zones)
                     .map_err(|e| format!("{e:#}")),
+                confirmed,
             ),
-            Job::Manage(change) => {
-                Message::Managed(api.manage(&change, &zones).map_err(|e| format!("{e:#}")))
-            }
+            Job::Manage(change) => Message::Managed(
+                api.manage_tracked(&change, &zones, &mut confirmed)
+                    .map_err(|e| format!("{e:#}")),
+                confirmed,
+            ),
             Job::Save(saving) => {
-                Message::Saved(api.save(&saving).map_err(|err| format!("{err:#}")))
+                let result = match replacement {
+                    Some(change) => api
+                        .manage_tracked(&change, &zones, &mut confirmed)
+                        .map(|_| ()),
+                    None if matches!(saving.place, crate::library::Place::Over(_)) => {
+                        Err(anyhow::anyhow!("Template missing · reload library"))
+                    }
+                    None => api.save(&saving),
+                };
+                Message::Saved(result.map_err(|err| format!("{err:#}")), confirmed)
             }
             Job::Send(changes) => {
                 let outcome = api.send_checked(&changes, &zones, |done| {
@@ -1164,8 +1184,14 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     Message::Checked(id, result) => view.checked_for(id, result),
                     Message::Progress(done) => view.progress(done),
                     Message::Library(result) => view.shelve(result),
-                    Message::Managed(result) => view.managed(result),
-                    Message::Saved(result) => view.saved(result),
+                    Message::Managed(result, confirmed) => {
+                        view.remember_library(confirmed);
+                        view.managed(result)
+                    }
+                    Message::Saved(result, confirmed) => {
+                        view.remember_library(confirmed);
+                        view.saved(result)
+                    }
                     Message::Sent(sent) => {
                         if !view.sent(sent) {
                             if let Some(file) = &mut checkpoint {
@@ -1966,6 +1992,58 @@ mod tests {
                 .contains("- 12m 70% Pace intensity=warmup")
         );
         assert!(v.draft.changes.is_empty());
+    }
+
+    #[test]
+    fn library_history_survives_restart_checks_conflicts_and_restores_selected_templates() {
+        use crate::library::manage::{Change, Item};
+        let mut v = library_week();
+        let mut folders = v.library.take().unwrap();
+        let folder = &mut folders[1];
+        let item = |e: crate::workout::PlanEvent| Item {
+            folder: 7,
+            name: "Singles".into(),
+            event: e,
+        };
+        let old = item(folder.workouts[0].clone());
+        folder.workouts[0].name = "Edited".into();
+        v.remember_library(vec![(old.clone(), Some(folder.workouts[0].clone()))]);
+        let removed = folder
+            .workouts
+            .drain(1..3)
+            .map(|e| (item(e), None))
+            .collect();
+        v.remember_library(removed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.json");
+        v.local.save(&path).unwrap();
+        v.local = crate::local::Local::load(&path).unwrap();
+        v.library = Some(folders);
+        type_keys(&mut v, "bu ");
+        assert!(draw(&v).contains("Restore as new"));
+        type_keys(&mut v, "\n");
+        assert!(v.job.is_none() && footer(&v).contains("confirm restore"));
+        type_keys(&mut v, "\n");
+        let Some(Job::Manage(Change::Restore(items))) = v.job.take() else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].event.name, "Sub-T 3x6m");
+        v.managed(Ok("Restored".into()));
+        v.fetch = Refresh::Idle;
+        type_keys(&mut v, "uh");
+        assert!(draw(&v).contains("Saved · Edited"));
+        type_keys(&mut v, "\n\n");
+        let Some(Job::Manage(Change::Update(pairs))) = v.job.take() else {
+            panic!()
+        };
+        assert!(pairs[0].1.same(&old.event));
+        v.managed(Ok("Reverted".into()));
+        v.fetch = Refresh::Idle;
+        v.library.as_mut().unwrap()[1].workouts[0].name = "Elsewhere".into();
+        type_keys(&mut v, "uh\n\n");
+        assert!(footer(&v).contains("changed or missing"));
+        assert!(v.job.is_none() && v.draft.changes.is_empty());
     }
 
     #[test]
