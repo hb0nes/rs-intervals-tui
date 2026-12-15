@@ -183,7 +183,12 @@ impl View {
         if HELP.matches(key)
             && (matches!(
                 self.mode,
-                Mode::Normal | Mode::Review(_) | Mode::Carry(_) | Mode::Week(_) | Mode::Propose(_)
+                Mode::Normal
+                    | Mode::Review(_)
+                    | Mode::Carry(_)
+                    | Mode::Week(_)
+                    | Mode::Compare(_)
+                    | Mode::Propose(_)
             ) || matches!(&self.mode,Mode::Steps(s) if !s.typing())
                 || matches!(&self.mode, Mode::Batch(b) if b.editor.as_ref().is_none_or(|e| !e.typing()))
                 || matches!(&self.mode, Mode::Manage(m) if m.can_help()))
@@ -620,7 +625,7 @@ impl View {
     }
 
     /// Lands on today in the current week, Monday in any other.
-    fn select_week(&mut self, week: usize) {
+    pub(crate) fn select_week(&mut self, week: usize) {
         let today = self.report.today_index.filter(|today| today / 7 == week);
         self.go(today.unwrap_or(week * 7));
     }
@@ -2514,6 +2519,22 @@ mod tests {
         let mut view = View::new(report.drafted(&Default::default()), Settings::default());
         (view.focus, view.day) = (0, 42);
         view
+    }
+
+    #[test]
+    fn compare_columns_are_independent_and_outlook_skips_matched_plans() {
+        let mut v = drafting();
+        v.report.weeks[4].actual.load = 65.;
+        type_keys(&mut v, ":compare\n  ");
+        let text = draw(&v);
+        assert!(text.contains("Outlook") && text.contains("145"), "{text}");
+        type_keys(&mut v, "hjj");
+        assert!(draw(&v).contains("07 Dec") && draw(&v).contains("Outlook"));
+        type_keys(&mut v, "\n");
+        assert_eq!(v.day, 35);
+        assert!(v.draft.changes.is_empty());
+        type_keys(&mut v, "c\x1b");
+        assert_eq!(v.day, 35);
     }
 
     #[test]

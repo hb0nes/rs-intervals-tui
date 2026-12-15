@@ -34,7 +34,7 @@ impl Totals {
         format!("{:.0}{}", self.load, if self.partial { "+" } else { "" })
     }
 
-    fn add(
+    pub(crate) fn add(
         &mut self,
         (secs, meters, load): (f64, f64, Option<f64>),
         zones: impl Iterator<Item = (bool, f64)>,
@@ -756,6 +756,7 @@ impl Report {
                 act.distance.unwrap_or_default(),
                 act.load,
             );
+            totals.partial |= act.load.is_none();
             if profile.iter().all(|&(_, zone)| zone > 0) {
                 totals.add(size, profile.iter().map(|&(secs, zone)| (zone <= 2, secs)));
             } else {

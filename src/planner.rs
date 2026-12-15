@@ -42,6 +42,7 @@ pub enum Mode {
     Rename(Box<PlanEvent>, Input),
     Propose(Proposal),
     Week(OtherWeek),
+    Compare(crate::compare::Compare),
     Review(Review),
     /// Earlier sends, newest first, to take one back.
     Reverts(Vec<Entry>, usize),
@@ -299,6 +300,7 @@ impl View {
                 self.mode,
                 Mode::Propose(_)
                     | Mode::Carry(_)
+                    | Mode::Compare(_)
                     | Mode::Week(_)
                     | Mode::Review(_)
                     | Mode::Reverts(..)
@@ -373,6 +375,7 @@ impl View {
                 _ => type_into(input, key),
             },
             Mode::Propose(_) => self.press_proposal(key),
+            Mode::Compare(_) => self.press_compare(key),
             Mode::Week(_) => self.press_week(key),
             Mode::Pick(_) => self.press_picker(key),
             Mode::Save(_) => self.press_save(key),
@@ -664,7 +667,7 @@ impl View {
     }
 
     /// Scrolls to the cursor.
-    fn show(&mut self) {
+    pub(crate) fn show(&mut self) {
         self.reveal = Some(if self.focus == 0 {
             Reveal::Week
         } else {
@@ -913,6 +916,7 @@ impl View {
                 }
             }
             Action::Progress => self.propose(Kind::Progress),
+            Action::Compare => self.compare(),
             Action::Swap => self.pick_week(false),
             Action::CopyTo => self.pick_week(true),
             Action::Move => self.pick_up(),
@@ -1408,6 +1412,10 @@ impl View {
                     Span::raw(operations::footer(&self.mode)),
                 ]));
             }
+            Mode::Compare(c) => lines.push(Line::from(vec![
+                ui::badge("COMPARE", ui::PLAN),
+                Span::raw(c.footer()),
+            ])),
             Mode::Command(_) => lines.push(Line::from(ui::badge("COMMAND", ui::ACTUAL))),
             Mode::Pick(_) => lines.push(Line::from(ui::badge("PICK", ui::PLAN))),
             Mode::Save(_) => lines.push(Line::from(ui::badge("LIBRARY", ui::EASY))),
@@ -1515,6 +1523,7 @@ impl View {
             Mode::Review(review) => self.draw_review(review, buf, area),
             Mode::Command(palette) => palette.draw(buf, area),
             Mode::Propose(proposal) => self.draw_proposal(proposal, buf, area),
+            Mode::Compare(c) => c.draw(self, buf, area),
             Mode::Week(pick) => self.draw_weeks(pick, buf, area),
             Mode::Pick(picker) => self.draw_picker(picker, buf, area),
             Mode::Save(save) => self.draw_save(save, buf, area),
