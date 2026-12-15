@@ -7,8 +7,7 @@ use crate::{
 };
 use ratatui::text::{Line, Span};
 
-pub fn sunday(report: &Report, week: usize) -> Option<f64> {
-    let d = week * 7 + 6;
+fn form_at(report: &Report, d: usize) -> Option<f64> {
     report
         .days
         .get(d)
@@ -16,6 +15,22 @@ pub fn sunday(report: &Report, week: usize) -> Option<f64> {
         .flatten()
         .or_else(|| report.forecast.get(d).copied().flatten())
         .map(|c| c.form())
+}
+
+pub fn sunday(report: &Report, week: usize) -> Option<f64> {
+    form_at(report, week * 7 + 6)
+}
+
+/// Keep both sides on the same date, even in a week with no Sunday workout.
+pub fn form_change(
+    before: &Report,
+    after: &Report,
+    week: usize,
+) -> Option<(usize, Option<f64>, f64)> {
+    (week * 7..week * 7 + 7).rev().find_map(|day| {
+        let new = form_at(after, day)?;
+        Some((day, form_at(before, day).map(f64::round), new.round()))
+    })
 }
 
 pub fn summary(before: &Report, after: &Report, w: usize) -> Line<'static> {

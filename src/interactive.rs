@@ -730,7 +730,7 @@ impl View {
 
     /// The lines under the page: the draft and what it asks, or where the user is and the keys
     /// that work there.
-    fn footer(&self) -> Vec<Line<'static>> {
+    fn footer(&self, width: u16) -> Vec<Line<'static>> {
         let (mut lines, idle) = self.plan_footer();
         if self.quit_until.is_some() {
             if !idle {
@@ -742,11 +742,25 @@ impl View {
             ]));
         } else if idle {
             let (mode, role, panel, help) = self.keys();
-            lines.push(Line::from(vec![
+            let mut line = Line::from(vec![
                 ui::badge(mode, role),
                 Span::styled(panel, Style::new().fg(role).bold()),
                 Span::raw(help),
-            ]));
+            ]);
+            if self.on_dashboard() && self.focus <= DAYS {
+                let extra = Span::styled(
+                    format!(
+                        "  {} compare  {} block",
+                        crate::palette::Action::Compare.key(),
+                        crate::palette::Action::Build.key()
+                    ),
+                    Style::new().fg(ACCENT).bold(),
+                );
+                if line.width() + extra.width() <= usize::from(width) {
+                    line.spans.push(extra);
+                }
+            }
+            lines.push(line);
         }
         lines
     }
@@ -845,7 +859,7 @@ impl View {
             return;
         }
         let width = area.width.min(240);
-        let lines = self.footer();
+        let lines = self.footer(width);
         let rows = lines.iter().map(|line| wrapped(&line.to_string(), width));
         let footer = rows.sum::<u16>().min(area.height / 3);
         let height = area.height - footer;
@@ -1422,7 +1436,7 @@ mod tests {
     }
 
     fn footer(view: &View) -> String {
-        let lines = view.footer();
+        let lines = view.footer(80);
         lines
             .iter()
             .map(|l| {
@@ -1660,7 +1674,7 @@ mod tests {
         for (input, days) in [("", 1), (" ", 1), ("ll", 1), (" ", 2), ("ll ", 3), (" ", 2)] {
             type_keys(&mut v, input);
             assert_eq!(v.selected_days().len(), days);
-            assert!(v.footer().last().unwrap().width() <= 80, "{}", footer(&v));
+            assert!(v.footer(80).last().unwrap().width() <= 80, "{}", footer(&v));
         }
         type_keys(&mut v, "\x1b");
         assert!(v.selection.is_none());
@@ -2648,6 +2662,13 @@ mod tests {
     #[test]
     fn compare_columns_are_independent_and_outlook_skips_matched_plans() {
         let mut v = drafting();
+        assert!(
+            v.footer(120)
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("c compare  B block")
+        );
         v.report.weeks[4].actual.load = 65.;
         type_keys(&mut v, ":compare\n  ");
         let text = draw(&v);
@@ -2707,6 +2728,7 @@ mod tests {
             "{preview}"
         );
         type_keys(&mut v, "\n");
+        assert!(footer(&v).contains("Form Sun -10 →"), "{}", footer(&v));
         let load = v.report.weeks[6].plan.show_load();
         type_keys(&mut v, "e");
         let w = v.writing.take().unwrap();

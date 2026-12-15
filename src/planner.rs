@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::keys::labels::*;
 use crate::{
     api::Outcome,
-    data::{Planned, Report},
+    data::Planned,
     draft::{At, Changes, Edit, Mark},
     interactive::{Refresh, Reveal, View},
     journal::{self, Entry},
@@ -1500,17 +1500,12 @@ impl View {
         if a != b {
             out += &format!(" · load {a} → {b}");
         }
-        let form = |report: &Report| {
-            let mut days = (7 * week..7 * week + 7).rev();
-            days.find_map(|d| report.days[d].map(|c| (d, c.form().round())))
-        };
-        if let Some((day, b)) = form(&self.report) {
-            let a = form(&self.base).map(|(_, a)| a);
-            if a != Some(b) {
-                let day = self.report.date(day).format("%a");
-                let a = a.map_or("–".into(), signed);
-                out += &format!(" · Form {day} {a} → {}", signed(b));
-            }
+        if let Some((day, a, b)) = crate::impact::form_change(&self.base, &self.report, week)
+            && a != Some(b)
+        {
+            let day = self.report.date(day).format("%a");
+            let a = a.map_or("?".into(), signed);
+            out += &format!(" · Form {day} {a} → {}", signed(b));
         }
         out
     }

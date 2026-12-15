@@ -394,17 +394,12 @@ pub fn effects(base: &Report, report: &Report, weeks: impl Fn(usize) -> bool) ->
             muted("easy/hard "),
             Span::raw(format!("{} → {}", share(&old.plan), share(&new.plan))),
         ]));
-        let last = |r: &Report| {
-            (7 * i..7 * i + 7)
-                .rev()
-                .find_map(|d| r.days[d].map(|c| (d, c)))
-        };
-        if let Some((day, after)) = last(report) {
-            let before = last(base).map_or("–".into(), |(_, c)| signed(c.form()));
+        if let Some((day, old, after)) = crate::impact::form_change(base, report, i) {
+            let before = old.map_or("?".into(), signed);
             form = Some(Row::new(vec![
                 Span::raw(format!("{}  ", report.date(day).format("%m-%d"))),
                 muted("Form "),
-                Span::raw(format!("{before} → {}", signed(after.form()))),
+                Span::raw(format!("{before} → {}", signed(after))),
             ]));
         }
     }
