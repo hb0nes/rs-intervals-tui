@@ -66,6 +66,7 @@ enum Target {
 
 pub struct Review {
     target: Target,
+    pub command: Option<crate::palette::Palette>,
     pub current: Vec<PlanEvent>,
     pub at: usize,
     preview: Preview,
@@ -85,6 +86,7 @@ impl Review {
     fn new(target: Target, current: Vec<PlanEvent>) -> Self {
         Self {
             target,
+            command: None,
             current,
             at: 0,
             preview: Preview::default(),
@@ -215,7 +217,46 @@ impl Review {
         false
     }
 
+    pub fn adjust(&mut self, change: crate::adjust::Adjustment, zones: &crate::data::Zones) {
+        let mut first = None;
+        for (i, event) in self.current.iter_mut().enumerate() {
+            let next = change.apply(event, zones);
+            if !next.same(event) {
+                first.get_or_insert(i);
+                *event = next;
+            }
+        }
+        self.problem = first
+            .is_none()
+            .then(|| "No matching steps would change · : adjust again".into());
+        self.at = first.unwrap_or(self.at);
+        self.preview.reset();
+    }
+
+    pub fn command_key(&mut self, key: KeyEvent, zones: &crate::data::Zones) -> bool {
+        use crate::palette::{Action, Palette, Pressed};
+        if let Some(command) = &mut self.command {
+            match command.press(key) {
+                Pressed::Close => self.command = None,
+                Pressed::Run(Action::Adjust(change)) => {
+                    self.command = None;
+                    self.adjust(change, zones);
+                }
+                _ => {}
+            }
+            true
+        } else if COMMAND.matches(key) && self.retry.is_none() {
+            self.command = Some(Palette::adjustments());
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn footer(&self) -> String {
+        if self.command.is_some() {
+            return "Set warmup / cooldown time or adjust reps by +N, -N or count".into();
+        }
         if let Some(err) = &self.problem {
             return err.clone();
         }
@@ -229,13 +270,13 @@ impl Review {
                     format!(" · {locked} locked")
                 };
                 format!(
-                    "{} total{skipped} · {BATCH_STEPS} steps · {RESET_ROW} reset row",
+                    "{} total{skipped} · {BATCH_STEPS} steps · {RESET_ROW} reset · {COMMAND} adjust",
                     duration(total(original), total(&self.current))
                 )
             }
-            Target::Copies(_) => "Creates new templates. Originals stay in place.".into(),
+            Target::Copies(_) => "Creates new templates · : adjust copies".into(),
             Target::Originals(_) => {
-                format!("Save directly to the library? · {RESET_ROW} reset row")
+                format!("Save to library? · {RESET_ROW} reset · {COMMAND} adjust")
             }
         }
     }
@@ -333,6 +374,9 @@ impl Review {
             }
         }
         self.draw_preview(buf, preview);
+        if let Some(command) = &self.command {
+            command.draw(buf, area);
+        }
     }
 
     fn draw_preview(&self, buf: &mut Buffer, preview: Rect) {

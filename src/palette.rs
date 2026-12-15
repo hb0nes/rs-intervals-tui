@@ -1,5 +1,6 @@
 //! The `:` line: vim's commands, and every operation by name.
 
+use crate::adjust::Adjustment;
 use crate::keys;
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
@@ -34,6 +35,7 @@ pub enum Action {
     Rename,
     Scale,
     Progress,
+    Adjust(Adjustment),
     Swap,
     CopyTo,
     Move,
@@ -72,7 +74,7 @@ const fn op(name: &'static str, keys: &'static str, needs: Needs, action: Action
     }
 }
 
-const OPERATIONS: [Operation; 20] = [
+const OPERATIONS: [Operation; 23] = [
     op("new workout", "o", Needs::Plan, Action::New),
     op("blank workout", "O", Needs::Plan, Action::Blank),
     op("manage workout library", "b", Needs::Plan, Action::Manage),
@@ -82,6 +84,24 @@ const OPERATIONS: [Operation; 20] = [
     op("edit steps", "s", Needs::Plan, Action::Steps),
     op("rename", "n", Needs::Workout, Action::Rename),
     op("scale", "< >", Needs::Plan, Action::Scale),
+    op(
+        "warmup 10m",
+        ":warmup",
+        Needs::Plan,
+        Action::Adjust(Adjustment::Warmup(600)),
+    ),
+    op(
+        "cooldown 8m",
+        ":cooldown",
+        Needs::Plan,
+        Action::Adjust(Adjustment::Cooldown(480)),
+    ),
+    op(
+        "reps -1",
+        ":reps",
+        Needs::Plan,
+        Action::Adjust(Adjustment::Reps(-1)),
+    ),
     op("progress", "", Needs::Plan, Action::Progress),
     op("swap with week", "", Needs::Plan, Action::Swap),
     op("copy to week", "", Needs::Plan, Action::CopyTo),
@@ -208,8 +228,25 @@ impl Palette {
             })
             .map(|o| o.action)
     }
+    pub fn adjustments() -> Self {
+        let mut p = Self::new(false, true);
+        p.list.retain(|op| matches!(op.action, Action::Adjust(_)));
+        p
+    }
+    fn adjustment(&self) -> Option<Result<Adjustment, &'static str>> {
+        let (cmd, value) = self.input.value().trim().split_once(char::is_whitespace)?;
+        self.list.iter().find(|o| {
+            matches!(o.action, Action::Adjust(_)) && o.keys.strip_prefix(':') == Some(cmd)
+        })?;
+        Some(Adjustment::parse(cmd, value.trim()))
+    }
     fn matches(&self) -> Vec<&'static Operation> {
         let text = self.input.value().trim();
+        let text = if self.adjustment().is_some() {
+            text.split_whitespace().next().unwrap()
+        } else {
+            text
+        };
         let exact = self
             .list
             .iter()
@@ -258,6 +295,11 @@ impl Palette {
 
     fn enter(&self, matches: &[&'static Operation]) -> Pressed {
         let text = self.input.value().trim();
+        if let Some(result) = self.adjustment() {
+            return result.map_or(Pressed::Stay, |adjustment| {
+                Pressed::Run(Action::Adjust(adjustment))
+            });
+        }
         match self.at.and_then(|at| matches.get(at)) {
             Some(operation) => Pressed::Run(operation.action),
             None if text.is_empty() => Pressed::Close,
@@ -277,6 +319,15 @@ impl Palette {
         let mut input = vec![Span::styled(":", Style::new().fg(ORANGE).bold())];
         input.extend(field(&self.input));
         Paragraph::new(Line::from(input)).render(line(inner.y), buf);
+        if let Some(value) = self.adjustment()
+            && inner.height > 1
+        {
+            let msg = match value {
+                Ok(_) => "Enter to preview matching steps",
+                Err(err) => err,
+            };
+            Paragraph::new(Line::styled(msg, ORANGE)).render(line(inner.y + 1), buf);
+        }
         let room = usize::from(inner.height.saturating_sub(2));
         let top = (self.at.unwrap_or(0) + 1).saturating_sub(room);
         for (i, operation) in matches.iter().enumerate().skip(top).take(room) {

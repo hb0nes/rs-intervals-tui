@@ -6,6 +6,70 @@ use crate::{
     workout::PlanEvent,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adjustment {
+    Warmup(u32),
+    Cooldown(u32),
+    Reps(i32),
+    SetReps(u32),
+}
+
+impl Adjustment {
+    pub fn parse(command: &str, value: &str) -> Result<Self, &'static str> {
+        match command {
+            "reps" => {
+                let n = value
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| n.unsigned_abs() <= crate::script::MAX_REPS && *n != 0)
+                    .ok_or("Use reps -1, +1 or a count from 1 to 99")?;
+                Ok(if value.starts_with(['+', '-']) {
+                    Self::Reps(n)
+                } else {
+                    Self::SetReps(n as u32)
+                })
+            }
+            "warmup" | "cooldown" => {
+                let Some(Size::Secs(n)) =
+                    crate::script::size(value).filter(|v| matches!(v, Size::Secs(1..)))
+                else {
+                    return Err("Give a duration like 10m or 8m30s");
+                };
+                Ok(if command == "warmup" {
+                    Self::Warmup(n)
+                } else {
+                    Self::Cooldown(n)
+                })
+            }
+            _ => Err("Choose warmup, cooldown or reps"),
+        }
+    }
+
+    pub fn apply(self, event: &PlanEvent, zones: &Zones) -> PlanEvent {
+        change(event, zones, |script, b| {
+            let block = script.blocks[b].clone();
+            match self {
+                Self::Warmup(n) | Self::Cooldown(n) => {
+                    let role = if matches!(self, Self::Warmup(_)) {
+                        Role::Warmup
+                    } else {
+                        Role::Cooldown
+                    };
+                    for piece in block.steps.iter().filter(|p| p.role == role) {
+                        script.put_size(piece, Size::Secs(n));
+                    }
+                }
+                Self::Reps(by) if has_work(&block) => {
+                    let n = block.count().saturating_add_signed(by);
+                    script.put_count(b, n.clamp(1, crate::script::MAX_REPS));
+                }
+                Self::SetReps(n) if has_work(&block) => script.put_count(b, n),
+                _ => {}
+            }
+        })
+    }
+}
+
 /// The workout at `percent` of its volume. Paces and rests stay. `shorter` keeps the number of
 /// reps and changes their length instead.
 pub fn scale(event: &PlanEvent, percent: u32, shorter: bool, zones: &Zones) -> PlanEvent {

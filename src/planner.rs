@@ -441,20 +441,23 @@ impl View {
         true
     }
 
+    fn edit_batch(&mut self, text: bool) {
+        let (keys, locked) = self.targets();
+        let events = keys
+            .iter()
+            .filter_map(|&k| self.planned(k))
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            self.notice = self.skipped(0, locked.len());
+        } else {
+            self.start_batch(events, locked.len(), text);
+        }
+    }
     fn edit_workouts(&mut self, text: bool) {
         if text || self.selection.is_some() || self.focus != DAYS {
-            let (keys, locked) = self.targets();
-            let events = keys
-                .iter()
-                .filter_map(|&k| self.planned(k))
-                .collect::<Vec<_>>();
-            if events.is_empty() {
-                self.notice = self.skipped(0, locked.len());
-            } else {
-                self.start_batch(events, locked.len(), text);
-            }
-            return;
+            return self.edit_batch(text);
         }
+
         if let Some(event) = self.single() {
             match Editor::new(event, self.at(), false) {
                 Some(mut editor) => {
@@ -903,6 +906,12 @@ impl View {
                 }
             }
             Action::Scale => self.scale(90),
+            Action::Adjust(change) => {
+                self.edit_batch(false);
+                if let Mode::Batch(b) = &mut self.mode {
+                    b.adjust(change, &self.base.zones);
+                }
+            }
             Action::Progress => self.propose(Kind::Progress),
             Action::Swap => self.pick_week(false),
             Action::CopyTo => self.pick_week(true),

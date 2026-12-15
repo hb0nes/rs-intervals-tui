@@ -2517,6 +2517,35 @@ mod tests {
     }
 
     #[test]
+    fn smart_adjustments_stack_in_one_review_and_preserve_unmatched_workouts() {
+        let mut v = library_week();
+        let original = plans(&v);
+        type_keys(&mut v, ":warmup 10m\n:cooldown 8m\n:reps -1\n");
+        assert!(draw(&v).contains("3 changed"), "{}", footer(&v));
+        type_keys(&mut v, "e");
+        let w = v.writing.take().unwrap();
+        assert!(w.text.contains("2x\n- 8m 95-97% Pace") && w.text.contains("Warmup\n- 10m"));
+        assert_eq!(w.text.matches("Cooldown\n- 8m").count(), 3);
+        v.written(w, Ok(None));
+        assert!(v.draft.changes.is_empty());
+        type_keys(&mut v, "\n");
+        assert_eq!(v.draft.changes.len(), 3);
+        type_keys(&mut v, "u");
+        assert_eq!(plans(&v), original);
+        type_keys(&mut v, "bvjj:warmup 7m\n");
+        assert!(draw(&v).contains("3 changed"));
+        type_keys(&mut v, ":reps 0\n");
+        assert!(draw(&v).contains("count from 1 to 99"));
+        type_keys(&mut v, "\x1b:reps +2\ne");
+        let w = v.writing.take().unwrap();
+        assert_eq!(w.text.matches("7m 70% Pace intensity=warmup").count(), 3);
+        assert!(w.text.contains("5x\n- 6m"));
+        v.written(w, Ok(None));
+        type_keys(&mut v, "\x1b");
+        assert!(v.job.is_none() && v.draft.changes.is_empty());
+    }
+
+    #[test]
     fn impact_follows_the_draft_and_uses_sunday_even_on_rest_days() {
         let mut v = big_week();
         v.base.forecast = vec![None; v.base.days.len()];

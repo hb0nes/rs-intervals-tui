@@ -131,7 +131,7 @@ impl Manager {
     pub fn footer(&self) -> Line<'static> {
         let text = match &self.state {
             State::List => format!(
-                "{PICK_J}/{PICK_K} move · {LIB_RANGE}/{LIB_MARKS} mark · {LIB_ALL} all · {LIB_SEARCH} search · {LIB_HISTORY} history · {HELP}"
+                "{PICK_J}/{PICK_K} move  {LIB_RANGE}/{LIB_MARKS} mark  {LIB_ALL} all  {LIB_SEARCH} find  {LIB_HISTORY} history  {COMMAND} adjust {HELP}"
             ),
             State::Review(review) => review.footer(),
             State::Search => format!("{OPEN} finish search · {BACK} clear"),
@@ -396,6 +396,11 @@ impl View {
         if matches!(m.state, State::Sending) {
             return;
         }
+        if let State::Review(review) = &mut m.state
+            && review.command_key(key, &self.base.zones)
+        {
+            return;
+        }
         if let State::History(h) = &mut m.state {
             match h.press(
                 key,
@@ -578,6 +583,7 @@ impl View {
                         }
                     }
                     keys::LIB_DELETE
+                    | keys::COMMAND
                     | keys::LIB_YANK
                     | keys::LIB_EDIT
                     | keys::LIB_BULK
@@ -606,8 +612,12 @@ impl View {
                         } else if code == keys::LIB_DELETE {
                             m.state = State::Delete(selected, 0);
                         } else {
-                            let review = Review::edit(selected);
-                            self.writing = Some(review.writing());
+                            let mut review = Review::edit(selected);
+                            if code == keys::COMMAND {
+                                review.command = Some(palette::Palette::adjustments());
+                            } else {
+                                self.writing = Some(review.writing());
+                            }
                             m.state = State::Review(Box::new(review));
                         }
                     }

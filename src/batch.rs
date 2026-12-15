@@ -22,6 +22,18 @@ pub struct Batch {
 }
 
 impl Batch {
+    pub fn adjust(&mut self, change: crate::adjust::Adjustment, zones: &crate::data::Zones) {
+        self.review.adjust(change, zones);
+        self.drop_stale_links();
+    }
+    fn drop_stale_links(&mut self) {
+        for (i, event) in self.review.current.iter().enumerate() {
+            if event.description != self.review.original(i).description {
+                self.links[i] = None;
+            }
+        }
+    }
+
     pub fn preview(&self) -> (chrono::NaiveDate, Vec<crate::draft::Edit>) {
         let at = self.review.at;
         let mut day = self.review.current[at].day();
@@ -116,6 +128,12 @@ impl View {
                     editor.set_notice(format!("{OPEN} keep row first, then {LIB_EDIT} edit all"));
                 }
                 Pressed::Stay => {}
+            }
+            return;
+        }
+        if b.review.command_key(key, &self.base.zones) {
+            if b.review.command.is_none() {
+                b.drop_stale_links();
             }
             return;
         }
