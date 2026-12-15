@@ -110,7 +110,7 @@ shortcuts! {
     Plan [UNDO = Char('u')] "undo" "";
     Plan [REDO = Char('r')] "redo after undo" "" Ctrl;
     Step [INCREASE = Char('+'), DECREASE = Char('-')] "adjust by count" "adjust";
-    Batch [BATCH_STEPS = Char('e')] "edit selected row" "";
+    Batch [BATCH_STEPS = Char('s')] "step editor for current row" "";
     Batch [RESET_ROW = Char('u')] "reset selected workout" "";
     Step [APPEND = Char('A'), INSERT = Char('I'), CHANGE = Char('C')] "append / insert / clear field" "edit";
     Step [TYPE = Char('i')] "type value" "";
@@ -224,9 +224,9 @@ fn shared() -> impl Iterator<Item = (Scope, &'static str, String)> {
         (
             Batch,
             "inspect / scroll steps",
-            format!("{ROW_DOWN}/{ROW_UP} {PREVIEW_UP}/{PREVIEW_DOWN}"),
+            format!("{ROW_DOWN}/{ROW_UP} {PAGE_DOWN}/{PAGE_UP}"),
         ),
-        (Batch, "edit all as text", TEXT.to_string()),
+        (Batch, "edit all as text", format!("{LIB_EDIT}/{TEXT}")),
         (Batch, "apply to draft / cancel", format!("{OPEN} / {BACK}")),
         (
             Run,

@@ -1,11 +1,10 @@
 //! Run templates in library folders. Calendar and plan entries stay separate.
-mod review;
 use super::*;
+use crate::edit::Review;
 use crate::{
     planner::Writing,
     ui::{self, ACCENT, EASY, HARD},
 };
-use review::Review;
 use std::collections::BTreeSet;
 
 #[derive(Clone)]
@@ -26,7 +25,7 @@ pub struct Paste {
 }
 
 impl Paste {
-    fn new(folder: &Folder, source: &[PlanEvent]) -> Self {
+    pub(crate) fn new(folder: &Folder, source: &[PlanEvent]) -> Self {
         let mut names: BTreeSet<_> = folder.workouts.iter().map(|e| e.name.clone()).collect();
         let events = source
             .iter()
@@ -311,7 +310,7 @@ impl View {
             return;
         };
         if let State::Review(review) = &mut m.state {
-            if review.written(result, &self.base.zones) {
+            if review.written(result, &self.report) {
                 m.state = State::List;
             }
             return;
@@ -430,7 +429,8 @@ impl View {
             State::Review(review) => {
                 if LIB_BULK.matches(key) || LIB_EDIT.matches(key) {
                     self.writing = Some(review.writing());
-                } else if let Some(job) = review.press(key, &folders, &self.collection.yanked) {
+                } else if let Some(job) = review.library_job(key, &folders, &self.collection.yanked)
+                {
                     if let Job::PasteTemplates(paste) = &job {
                         m.focus_after_save = Some((paste.folder, paste.events[0].name.clone()));
                     }

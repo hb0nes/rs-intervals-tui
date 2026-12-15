@@ -1,18 +1,43 @@
-//! Review original templates or pending copies before sending any changes.
-use super::*;
+//! One text editor and before/after review for calendar plans and library templates.
+use crate::{
+    data::Report,
+    days::clock,
+    keys::{self, labels::*},
+    library::{
+        Folder, Preview,
+        manage::{Change, Item, Paste},
+    },
+    planner::{Job, PAST, Writing, count, letter},
+    sheet,
+    ui::{EASY, HARD, TINT},
+    workout::{self, PlanEvent},
+};
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::KeyEvent,
+    layout::Rect,
+    style::Style,
+    text::Line,
+    widgets::{Paragraph, Widget},
+};
+use std::collections::BTreeSet;
 
 enum Target {
+    Calendar {
+        original: Vec<PlanEvent>,
+        locked: usize,
+    },
     Originals(Vec<Item>),
     Copies(Paste),
 }
 
-pub(super) struct Review {
+pub struct Review {
     target: Target,
-    current: Vec<PlanEvent>,
-    at: usize,
+    pub current: Vec<PlanEvent>,
+    pub at: usize,
     preview: Preview,
     retry: Option<String>,
-    problem: Option<String>,
+    pub problem: Option<String>,
 }
 
 impl Review {
@@ -25,6 +50,16 @@ impl Review {
             retry: None,
             problem: None,
         }
+    }
+
+    pub fn calendar(events: Vec<PlanEvent>, locked: usize) -> Self {
+        Self::new(
+            Target::Calendar {
+                original: events.clone(),
+                locked,
+            },
+            events,
+        )
     }
 
     pub fn edit(items: Vec<Item>) -> Self {
@@ -42,8 +77,9 @@ impl Review {
         Self::new(Target::Copies(paste), current)
     }
 
-    fn original(&self, i: usize) -> &PlanEvent {
+    pub fn original(&self, i: usize) -> &PlanEvent {
         match &self.target {
+            Target::Calendar { original, .. } => &original[i],
             Target::Originals(items) => &items[i].event,
             Target::Copies(paste) => &paste.events[i],
         }
@@ -60,25 +96,30 @@ impl Review {
     pub fn writing(&self) -> Writing {
         let mut writing = Writing::new(self.current[0].clone(), None);
         writing.text = self.retry.clone().unwrap_or_else(|| {
+            let file = if matches!(self.target, Target::Calendar { .. }) {
+                PlanEvent::to_file
+            } else {
+                PlanEvent::template_file
+            };
             if self.current.len() == 1 {
-                return self.current[0].template_file();
+                return file(&self.current[0]);
             }
             self.current
                 .iter()
                 .enumerate()
-                .map(|(i, e)| format!("### workout {}\n{}", i + 1, e.template_file()))
+                .map(|(i, e)| format!("### workout {}\n{}", i + 1, file(e)))
                 .collect::<Vec<_>>()
                 .join("\n")
         });
         writing
     }
 
-    pub fn written(&mut self, result: Result<Option<String>, String>, zones: &Zones) -> bool {
+    pub fn written(&mut self, result: Result<Option<String>, String>, report: &Report) -> bool {
         let text = match result {
             Ok(Some(text)) => text,
             Ok(None) => {
                 return self.retry.is_none()
-                    && matches!(self.target, Target::Originals(_))
+                    && !matches!(self.target, Target::Copies(_))
                     && self.changed() == 0;
             }
             Err(err) => {
@@ -86,7 +127,18 @@ impl Review {
                 return false;
             }
         };
-        match crate::workout::read_templates(&text, &self.current, zones) {
+        let parsed = if matches!(self.target, Target::Calendar { .. }) {
+            workout::read_sections(&text, &self.current, &report.zones, true).and_then(|events| {
+                if events.iter().all(|e| report.day_index(e.day()).is_some()) {
+                    Ok(events)
+                } else {
+                    Err(PAST.into())
+                }
+            })
+        } else {
+            workout::read_sections(&text, &self.current, &report.zones, false)
+        };
+        match parsed {
             Ok(events) => {
                 self.preview.reset();
                 self.at = events
@@ -111,9 +163,23 @@ impl Review {
             return err.clone();
         }
         match &self.target {
+            Target::Calendar { original, locked } => {
+                let total =
+                    |events: &[PlanEvent]| clock(events.iter().map(|e| e.metrics.secs).sum());
+                let skipped = if *locked == 0 {
+                    String::new()
+                } else {
+                    format!(" · {locked} locked")
+                };
+                format!(
+                    "{} → {}{skipped} · {BATCH_STEPS} steps · {RESET_ROW} reset row",
+                    total(original),
+                    total(&self.current)
+                )
+            }
             Target::Copies(_) => "Creates new templates. Originals stay in place.".into(),
             Target::Originals(_) => {
-                format!("{} changed · Save directly to the library?", self.changed())
+                format!("Save directly to the library? · {RESET_ROW} reset row")
             }
         }
     }
@@ -121,6 +187,14 @@ impl Review {
     pub fn draw(&self, buf: &mut Buffer, area: Rect) {
         let n = self.current.len();
         let (title, action) = match &self.target {
+            Target::Calendar { .. } => (
+                format!(
+                    "Update {} · {} changed",
+                    count(n, "workout"),
+                    self.changed()
+                ),
+                format!("{OPEN} apply to draft"),
+            ),
             Target::Copies(paste) => (
                 format!("Paste {} into {}", count(n, "template"), paste.name),
                 format!("{LEFT}/{RIGHT} folder · {OPEN} paste"),
@@ -170,7 +244,8 @@ impl Review {
                 width: r.width.saturating_sub(time.len() as u16 + 2),
                 ..r
             };
-            Paragraph::new(Line::styled(format!("{cursor}{symbol} {}", e.name), EASY))
+            let name = self.label(e);
+            Paragraph::new(Line::styled(format!("{cursor}{symbol} {name}"), EASY))
                 .render(left, buf);
             Paragraph::new(Line::raw(time).right_aligned()).render(r, buf);
             if self.at == i {
@@ -185,7 +260,7 @@ impl Review {
             let mut lines = vec![];
             for (label, a, b, color) in [("Before", old, e, HARD), ("After", e, old, EASY)] {
                 lines.push(Line::styled(
-                    format!("{label} · {}", a.name),
+                    format!("{label} · {}", self.label(a)),
                     Style::new().fg(color).bold(),
                 ));
                 let other: Vec<_> = b.description.lines().collect();
@@ -203,6 +278,7 @@ impl Review {
                 }
             }
             let folder = match &self.target {
+                Target::Calendar { .. } => "Calendar",
                 Target::Originals(items) => &items[self.at].name,
                 Target::Copies(p) => &p.name,
             };
@@ -211,21 +287,53 @@ impl Review {
         }
     }
 
-    pub fn press(
+    fn label(&self, event: &PlanEvent) -> String {
+        match self.target {
+            Target::Calendar { .. } => {
+                format!("{}  {}", event.start.format("%a %d %b"), event.name)
+            }
+            _ => event.name.clone(),
+        }
+    }
+
+    pub fn replace_row(&mut self, event: PlanEvent) {
+        self.current[self.at] = event;
+        self.problem = None;
+        self.preview.reset();
+    }
+
+    pub fn navigate(&mut self, key: KeyEvent) -> bool {
+        if self.retry.is_some() || self.preview.scroll(key) {
+            return true;
+        }
+        if RESET_ROW.matches(key) {
+            self.replace_row(self.original(self.at).clone());
+            return true;
+        }
+        let n = self.current.len();
+        let code = letter(key.code);
+        if matches!(code, keys::ROW_UP | keys::ROW_DOWN) {
+            self.at = (self.at + if code == keys::ROW_DOWN { 1 } else { n - 1 }) % n;
+            self.preview.reset();
+            return true;
+        }
+        if OPEN.matches(key) && !matches!(self.target, Target::Copies(_)) && self.changed() == 0 {
+            self.problem = Some(format!("No changes · {LIB_EDIT} edit · {BACK} back"));
+            return true;
+        }
+        false
+    }
+
+    pub fn library_job(
         &mut self,
         key: KeyEvent,
         folders: &[&Folder],
         source: &[PlanEvent],
     ) -> Option<Job> {
-        if self.retry.is_some() || self.preview.scroll(key) {
+        if self.navigate(key) {
             return None;
         }
-        let n = self.current.len();
-        let code = crate::planner::letter(key.code);
-        if matches!(code, keys::ROW_UP | keys::ROW_DOWN) {
-            self.at = (self.at + if code == keys::ROW_DOWN { 1 } else { n - 1 }) % n;
-            self.preview.reset();
-        }
+        let code = letter(key.code);
         match &mut self.target {
             Target::Copies(paste) => {
                 let Some(index) = folders.iter().position(|f| f.id == paste.folder) else {
@@ -269,10 +377,7 @@ impl Review {
                     .filter(|(i, e)| !i.event.same(e))
                     .map(|(i, e)| (i.clone(), e.clone()))
                     .collect();
-                if !updates.is_empty() {
-                    return Some(Job::Manage(Change::Update(updates)));
-                }
-                self.problem = Some(format!("No changes · {TEXT} edit · {BACK} back"));
+                return Some(Job::Manage(Change::Update(updates)));
             }
             _ => {}
         }

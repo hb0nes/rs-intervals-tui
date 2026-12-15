@@ -6,6 +6,7 @@ mod data;
 mod days;
 mod detail;
 mod draft;
+mod edit;
 mod external;
 mod graph;
 mod interactive;

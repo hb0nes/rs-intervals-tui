@@ -5,7 +5,7 @@ use ratatui::widgets::Wrap;
 use std::cell::Cell;
 
 #[derive(Default)]
-pub(super) struct Preview {
+pub(crate) struct Preview {
     offset: Cell<usize>,
     page: Cell<usize>,
     limit: Cell<usize>,

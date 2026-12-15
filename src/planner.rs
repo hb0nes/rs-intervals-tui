@@ -207,6 +207,10 @@ impl View {
 
     /// Keys that edit the plan; false leaves the key to the dashboard.
     pub fn press_plan(&mut self, code: KeyCode) -> bool {
+        if code == keys::OPEN && self.selection.is_some() {
+            self.edit_workouts(true);
+            return true;
+        }
         let KeyCode::Char(c) = code else {
             return code == keys::BACK && self.selection.take().is_some();
         };
@@ -432,7 +436,7 @@ impl View {
     }
 
     fn edit_workouts(&mut self, text: bool) {
-        if self.selection.is_some() || self.focus != DAYS {
+        if text || self.selection.is_some() || self.focus != DAYS {
             let (keys, locked) = self.targets();
             let events = keys
                 .iter()
@@ -446,10 +450,6 @@ impl View {
             return;
         }
         if let Some(event) = self.single() {
-            if text {
-                self.writing = Some(Writing::new(event, None));
-                return;
-            }
             match Editor::new(event, self.at(), false) {
                 Some(mut editor) => {
                     if let Some(link) = self.local.linked(&editor.event) {
@@ -793,7 +793,7 @@ impl View {
     }
 
     /// Puts the cursor on a workout; on the overview the week is enough.
-    fn seek(&mut self, key: PlanKey) {
+    pub(crate) fn seek(&mut self, key: PlanKey) {
         let found = self
             .report
             .calendar
@@ -1411,7 +1411,7 @@ impl View {
                 ui::badge("MARK", ui::FATIGUE),
                 Span::styled(format!(" {hint} "), ui::ACCENT),
                 Span::raw(format!(
-                    "· {} new  {PASTE} paste  {TEXT} edit  {YANK} yank  {DELETE} del  {BACK}",
+                    "· {} new  {PASTE} paste  {LIB_EDIT} edit  {YANK} yank  {DELETE} del  {BACK}",
                     Action::New.key()
                 )),
             ]);
@@ -1422,7 +1422,7 @@ impl View {
                 ui::badge("VISUAL", ui::FATIGUE),
                 Span::styled(" 1 week ", ui::ACCENT),
                 Span::raw(format!(
-                    "· {TOGGLE_DAY} mark days · {} new · {TEXT} edit · {YANK} yank · {DELETE} delete · {BACK}",
+                    "· {TOGGLE_DAY} mark days · {} new · {LIB_EDIT} edit · {YANK} yank · {DELETE} delete · {BACK}",
                     Action::New.key()
                 )),
             ]);
@@ -1443,7 +1443,7 @@ impl View {
                 Style::new().fg(ui::FATIGUE).bold(),
             ),
             Span::raw(format!(
-                "· {} new · {TEXT} edit · {YANK} yank · {DELETE} del · {} move · {BACK}",
+                "· {} new · {LIB_EDIT} edit · {YANK} yank · {DELETE} del · {} move · {BACK}",
                 Action::New.key(),
                 Action::Move.key()
             )),

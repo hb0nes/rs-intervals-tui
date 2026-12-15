@@ -783,7 +783,8 @@ impl View {
                         crate::palette::Action::Manage.key()
                     ),
                     DAYS => format!(
-                        "{} edit  {NAME} name  {} new  {} library  {COMMAND}",
+                        "{} edit  {} steps  {NAME} name  {} new  {} library  {COMMAND}",
+                        crate::palette::Action::Text.key(),
                         crate::palette::Action::Steps.key(),
                         crate::palette::Action::New.key(),
                         crate::palette::Action::Manage.key()
@@ -1558,7 +1559,7 @@ mod tests {
     #[test]
     fn revert_refuses_to_replace_unsent_edits() {
         let mut v = big_week();
-        type_keys(&mut v, "\nle+\n");
+        type_keys(&mut v, "\nls+\n");
         let change = v.draft.changes.values().next().unwrap().clone();
         let at = Local::now();
         v.mode = Mode::Reverts(
@@ -2064,6 +2065,97 @@ mod tests {
         assert!(v.draft.changes.is_empty());
     }
     #[test]
+    fn calendar_and_library_use_the_same_editor_and_review_keys() {
+        for (selection, calendar) in [("\nvll", true), ("bvjj", false)] {
+            for open in ["e", "E", "\n"] {
+                let mut v = library_week();
+                type_keys(&mut v, selection);
+                type_keys(&mut v, open);
+                let w = v.writing.take().unwrap();
+                assert_eq!(w.text.matches("### workout").count(), 3);
+                assert_eq!(
+                    w.text.matches("date:").count(),
+                    if calendar { 3 } else { 0 }
+                );
+                v.written(w, Ok(None));
+                type_keys(&mut v, open);
+                let w = v.writing.take().unwrap();
+                assert_eq!(w.text.matches("### workout").count(), 3);
+                let edited = w.text.replace("name: ", "name: Revised ");
+                v.written(w, Ok(Some(edited)));
+                let review = draw(&v);
+                for label in [
+                    "3 changed",
+                    "Before",
+                    "After",
+                    "j/k inspect",
+                    "e edit",
+                    "Esc cancel",
+                ] {
+                    assert!(review.contains(label), "{label} in {review}");
+                }
+                type_keys(&mut v, "jue");
+                let w = v.writing.take().unwrap();
+                assert_eq!(w.text.matches("name: Revised ").count(), 2);
+                assert!(
+                    !w.text
+                        .split("### workout 2")
+                        .nth(1)
+                        .unwrap()
+                        .split("### workout 3")
+                        .next()
+                        .unwrap()
+                        .contains("Revised")
+                );
+                v.written(w, Ok(None));
+                assert!(draw(&v).contains("2 changed"));
+                type_keys(&mut v, "\x1b");
+                assert!(v.draft.changes.is_empty() && v.job.is_none());
+                type_keys(&mut v, "e");
+                let original = v.writing.take().unwrap();
+                assert!(!original.text.contains("Revised"));
+                assert_eq!(original.text.matches("### workout").count(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_review_scrolls_and_accepts_sparse_edits_as_one_change() {
+        let mut v = big_week();
+        type_keys(&mut v, "\nVll ll e");
+        let w = v.writing.take().unwrap();
+        assert_eq!(w.text.matches("### workout").count(), 3);
+        let text = w.text.replace("name: ", "name: Revised ").replace(
+            "\n\n### workout 2",
+            &format!("{}\n### workout 2", "\n- 1m 70% Pace".repeat(20)),
+        );
+        v.written(w, Ok(Some(text)));
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut render = |v: &mut View| {
+            t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+            screen(&t)
+        };
+        let before = render(&mut v);
+        assert!(
+            before.contains("Ctrl-D") && before.contains("Before"),
+            "{before}"
+        );
+        v.press(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let scrolled = render(&mut v);
+        assert!(!scrolled.contains("Before"));
+        v.press(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(render(&mut v), before);
+        type_keys(&mut v, "\n");
+        let revisions = plans(&v)
+            .into_iter()
+            .filter_map(|(day, name)| name.starts_with("Revised").then_some(day))
+            .collect::<Vec<_>>();
+        assert_eq!(revisions, [42, 44, 46]);
+        type_keys(&mut v, "u");
+        assert!(v.draft.changes.is_empty() && v.job.is_none());
+    }
+
+    #[test]
     fn five_distinct_workouts_are_reviewed_and_applied_together() {
         let mut v = big_week();
         v.base
@@ -2100,7 +2192,7 @@ mod tests {
             assert!(screen_text.contains(title), "{title} · {screen_text}");
         }
         assert!(v.draft.changes.is_empty());
-        type_keys(&mut v, "eC7");
+        type_keys(&mut v, "sC7");
         t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
         assert!(screen(&t).contains("▶7"));
         type_keys(&mut v, "\n\n");
@@ -2122,7 +2214,7 @@ mod tests {
             for (input, label) in [
                 ("", "NORMAL"),
                 ("\nlv", "VISUAL"),
-                ("\x1be", "STEP"),
+                ("\x1bs", "STEP"),
                 ("v3r", "SET"),
                 ("\nW", "REVIEW"),
                 ("\x1bqq", "QUIT"),
@@ -2355,14 +2447,14 @@ mod tests {
         assert_eq!(plan.mark, crate::draft::Mark::New);
         assert_eq!(view.draft.changes.len(), 1);
 
-        type_keys(&mut view, "e+++++");
+        type_keys(&mut view, "s+++++");
         assert_eq!(view.report.calendar[35].plans[0].session.secs, 2_700.0);
         type_keys(&mut view, "\x1b");
         assert_eq!(view.report.calendar[35].plans[0].session.secs, 2_400.0);
         type_keys(&mut view, "u");
         assert!(view.draft.changes.is_empty());
         view.go(33);
-        type_keys(&mut view, "e");
+        type_keys(&mut view, "s");
         assert!(footer(&view).contains("No steps here"));
     }
 
@@ -2487,7 +2579,7 @@ mod tests {
     fn text_from_the_editor_updates_the_plan_or_says_what_is_wrong() {
         let mut view = drafting();
         view.go(33);
-        view.press(char_key('E'));
+        view.press(char_key('e'));
         let writing = view.writing.take().unwrap();
         assert_eq!(writing.text, "name: Sub-T 4x6m\ndate: 2026-12-05\n\n\n");
         let text = "name: Sub-T 4x6m\ndate: 2026-12-05\n\n4x\n- 6mm 95% Pace\n- 1m 60% Pace\n";
@@ -2497,11 +2589,18 @@ mod tests {
             "{}",
             footer(&view)
         );
-        type_keys(&mut view, "\n");
+        type_keys(&mut view, "e");
         let writing = view.writing.take().unwrap();
         assert_eq!(writing.text, text, "what was typed is not lost");
         let text = text.replace("6mm", "6m").replace("12-05", "12-07");
         view.written(writing, Ok(Some(text)));
+        assert!(view.draft.changes.is_empty());
+        let review = draw(&view);
+        assert!(
+            review.contains("Before · Sat 05 Dec") && review.contains("After · Mon 07 Dec"),
+            "{review}"
+        );
+        type_keys(&mut view, "\n");
         assert_eq!(view.day, 35, "the cursor follows a new date");
         let plan = &view.report.calendar[35].plans[0];
         assert_eq!(
@@ -2514,6 +2613,7 @@ mod tests {
         let writing = view.writing.take().unwrap();
         let power = writing.text.replace("95% Pace", "95%");
         view.written(writing, Ok(Some(power)));
+        type_keys(&mut view, "\n");
         assert_eq!(view.report.weeks[5].plan.show_load(), "0+");
         let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
         terminal
@@ -2644,7 +2744,7 @@ mod tests {
     #[test]
     fn review_expands_steps_and_folds_weeks() {
         let mut v = big_week();
-        type_keys(&mut v, "\nle+\nW ");
+        type_keys(&mut v, "\nls+\nW ");
         assert!(draw(&v).contains("Before") && draw(&v).contains("Draft"));
         type_keys(&mut v, "z");
         assert!(!draw(&v).contains("Before"));
@@ -2988,7 +3088,7 @@ mod tests {
     #[test]
     fn step_editor_local_undo_redo() {
         let mut v = big_week();
-        type_keys(&mut v, "\nle+");
+        type_keys(&mut v, "\nls+");
         let old = draw(&v);
         type_keys(&mut v, "d");
         let deleted = draw(&v);

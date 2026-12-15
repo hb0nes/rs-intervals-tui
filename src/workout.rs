@@ -133,42 +133,20 @@ impl PlanEvent {
 }
 
 /// Section order preserves identity even when two workouts share a name and date.
-pub fn read_batch<'a>(
-    text: &str,
-    events: impl Iterator<Item = &'a PlanEvent>,
-    zones: &Zones,
-) -> Result<Vec<PlanEvent>, String> {
-    read_sections(text, events, zones, true)
-}
-
-pub fn read_templates(
+pub fn read_sections(
     text: &str,
     events: &[PlanEvent],
     zones: &Zones,
-) -> Result<Vec<PlanEvent>, String> {
-    if events.len() == 1 {
-        read_sections(
-            &format!("### workout 1\n{text}"),
-            events.iter(),
-            zones,
-            false,
-        )
-    } else {
-        read_sections(text, events.iter(), zones, false)
-    }
-}
-
-fn read_sections<'a>(
-    text: &str,
-    events: impl Iterator<Item = &'a PlanEvent>,
-    zones: &Zones,
     calendar: bool,
 ) -> Result<Vec<PlanEvent>, String> {
-    let text = text.replace("\r\n", "\n");
+    let mut text = text.replace("\r\n", "\n");
+    if events.len() == 1 {
+        text.insert_str(0, "### workout 1\n");
+    }
     let mut parts = text.split("\n### workout ");
     let mut out = vec![];
     let broken = || "Keep all ### workout headings in their original order".to_string();
-    for (i, event) in events.enumerate() {
+    for (i, event) in events.iter().enumerate() {
         let section = parts.next().ok_or_else(broken)?;
         let section = if i == 0 {
             section.strip_prefix("### workout ").ok_or_else(broken)?
@@ -227,7 +205,7 @@ mod tests {
             events[0].to_file(),
             events[1].to_file()
         );
-        let parse = |s: &str| read_batch(s, events.iter(), &zones);
+        let parse = |s: &str| read_sections(s, &events, &zones, true);
         let renamed = parse(&file.replacen("Easy", "Short", 1).replace('\n', "\r\n")).unwrap();
         assert_eq!(renamed[0].key, events[0].key);
         assert_eq!(renamed[0].name, "Short");

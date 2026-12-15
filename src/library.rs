@@ -3,7 +3,7 @@
 pub mod manage;
 mod preview;
 use crate::keys;
-use preview::Preview;
+pub(crate) use preview::Preview;
 use ratatui::{
     buffer::Buffer,
     crossterm::event::KeyEvent,

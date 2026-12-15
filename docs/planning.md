@@ -15,7 +15,7 @@ progressing one, and cleaning up stray workouts.
 
 | Question | Decision | Reason |
 |---|---|---|
-| How do you edit? | Keys on the calendar, a `:` palette for operations with settings, `$EDITOR` for one workout as text | Small edits stay one key; week-sized ones show their effect before you commit |
+| How do you edit? | Keys on the calendar, a `:` palette for operations with settings, `$EDITOR` for one or more workouts as text | Small edits stay one key; week-sized ones show their effect before you commit |
 | When does Intervals.icu change? | Only on `:w`, after a review sheet | Edits are a draft until then |
 | Does paste replace? | Never. `p` always adds next to what is there | Vim does not override either; `d` and `u` make cleaning up cheap |
 | Does moving onto a busy day swap? | No, both workouts stay on that day | Same rule as paste |
@@ -147,8 +147,8 @@ one workout.
 | `p` | paste alongside or repeat one day on all selected days | paste into the week |
 | `m` | pick up the workout or selection, `h j k l H L` to carry, `Enter` to drop, `Esc` to put back | same, for the week |
 | `<` / `>` | open the scale sheet at 90% / 110%; pressed again, 10% further | same, for the week |
-| `e` | step editor or selection review | review the week |
-| `E` | open workout or selection as text | open all editable workouts as text |
+| `e` / `E` | open workout or selection as text | open all editable workouts as text |
+| `s` | step editor or selection review | review the week |
 | `n` | rename this workout | |
 | `o` | new workout on this day | same |
 | `b` | manage library templates | same |
@@ -225,7 +225,7 @@ workout stays visible at its place until sent, and the cursor can rest on it.
 | Failed part way | `Sent 2 of 3 · <reason> · the rest is still in your draft · :w retries` |
 | Offline or rejected key | `Couldn't reach Intervals.icu` / `Intervals.icu rejected the API key` |
 | Changed on the website | `Changed on Intervals.icu too · o keep yours · t take theirs` |
-| Text that can't be read | `Line 4: "12mm" isn't a duration · Enter edit again · Esc drop the edit` |
+| Text that can't be read | `Line 4: "12mm" isn't a duration · e edit again · Esc drop the edit` |
 | Empty library | `Your Intervals.icu library is empty · S saves the workout under the cursor` |
 
 ## 7. Sending
@@ -273,7 +273,7 @@ silently drop, such as `- stretch` or `- 10min 75% Pace`, are reported when an e
 A workout with a line or a power target that gives no pace still sends fine. Its load shows `L?`, week
 totals leave it out and say so with a trailing `+`, and the server's number replaces it after sending.
 
-### Step editor, `e`
+### Step editor, `s`
 
 `j`/`k` step, `h`/`l` field, `+`/`-` adjust, `i` type a value, `a` add a step, `r` repeat it with a
 rest, `d` delete one, `E` as text, `Enter` keep, `Esc` drop the edit. It opens on the repeat count.
@@ -286,12 +286,18 @@ behind it. `a` on the warm-up or cool-down puts a steady step between the two.
 The name follows the steps when it contains their old size: `2x12m` in "Sub-T 2x12m", `45m` in
 "Easy 45m". A name that doesn't match its steps is left alone. `n` edits it directly.
 
-### As text, `E`
+### As text, `e` or `E`
 
 `$VISUAL`, then `$EDITOR`, then `vi`. The file holds `name:`, `date:`, a blank line and the
 description. An unchanged file or a non-zero exit (`:cq`) changes nothing.
-Multiple workouts share a buffer with numbered headings in a fixed order. Review one row
-at a time with `j`/`k`. Accepting the batch updates the draft in one undo step.
+Multiple workouts share a buffer with numbered headings in a fixed order. With an active
+selection, `Enter` also opens the editor. Library templates omit the date.
+
+Use `:wq` to review the changes. Inspect each workout with `j`/`k`, scroll with
+`Ctrl-D`/`Ctrl-U`, reset one row with `u`, reopen the buffer with `e` or cancel with
+`Esc`. On the calendar, `s` opens the current row in the step editor. Press `Enter` to
+apply the calendar edits to the draft in one undo step. In the library, `Enter` saves
+directly to Intervals.icu.
 
 ### Scale
 
@@ -384,7 +390,7 @@ unchanged, and computed load and zones equal the server's for the cases in secti
 *Done when:* changing `12m` to `10m` in the editor updates load, profile and Form before sending, and the
 server's load after sending is the same number.
 
-**5. Step editor and new workouts.** `e`, rename, `o` with an empty workout.
+**5. Step editor and new workouts.** `s`, rename, `o` with an empty workout.
 *Done when:* 8x3 becomes 6x3 with two presses of `-` and the name follows.
 
 **6. Palette, scale, progress, swap.** Fuzzy `:`, the sheets, `<`, `>`, `.` for both.
