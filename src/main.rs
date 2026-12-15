@@ -9,6 +9,7 @@ mod draft;
 mod edit;
 mod external;
 mod graph;
+mod impact;
 mod interactive;
 mod journal;
 mod keys;

@@ -55,6 +55,10 @@ struct Item {
 }
 
 impl Proposal {
+    pub fn day(&self) -> chrono::NaiveDate {
+        self.list[self.at].event.day()
+    }
+
     fn result(&self, item: &Item, zones: &Zones) -> Option<PlanEvent> {
         let now = match self.kind {
             Kind::Scale { percent, shorter } => {
@@ -107,7 +111,7 @@ pub struct OtherWeek {
     copy: bool,
     /// First and last week it is about.
     from: (usize, usize),
-    at: usize,
+    pub at: usize,
 }
 
 impl View {

@@ -2439,6 +2439,43 @@ mod tests {
     }
 
     #[test]
+    fn impact_follows_the_draft_and_uses_sunday_even_on_rest_days() {
+        let mut v = big_week();
+        v.base.forecast = vec![None; v.base.days.len()];
+        v.base.forecast[48] = Some(crate::data::Condition {
+            fitness: 60.,
+            fatigue: 70.,
+            projected: true,
+        });
+        v.redraft();
+        type_keys(&mut v, "<<");
+        let preview = footer(&v);
+        assert!(
+            preview.contains("load 328→") && preview.contains("Sun Form -10→"),
+            "{preview}"
+        );
+        type_keys(&mut v, "\n");
+        let load = v.report.weeks[6].plan.show_load();
+        type_keys(&mut v, "e");
+        let w = v.writing.take().unwrap();
+        let text = w
+            .text
+            .replace("70-76% Pace", "65% Pace")
+            .replace("71-76% Pace", "60% Pace");
+        v.written(w, Ok(Some(text)));
+        let review = footer(&v);
+        assert!(
+            review.contains(&format!("load {load}→"))
+                && review.contains(" easy ")
+                && review.contains(" hard "),
+            "{review}"
+        );
+        assert_eq!(v.report.weeks[6].plan.show_load(), load);
+        type_keys(&mut v, "\x1bu");
+        assert!(v.draft.changes.is_empty());
+    }
+
+    #[test]
     fn scaling_a_week_previews_applies_and_repeats() {
         let mut view = big_week();
         let load = |view: &View, week: usize| view.report.weeks[week].plan.load;

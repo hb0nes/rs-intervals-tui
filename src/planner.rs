@@ -1323,7 +1323,9 @@ impl View {
             .map(|(s, n)| format!("{s}{n}"))
             .collect::<Vec<_>>()
             .join(" ");
-        if changes > 0 && !matches!(self.mode, Mode::Quit) {
+        if let Some(impact) = self.impact() {
+            lines.push(impact);
+        } else if changes > 0 && !matches!(self.mode, Mode::Quit) {
             let hint = if matches!(self.mode, Mode::Normal) {
                 format!(" · {} review · {UNDO} undo", Action::Send.key())
             } else {

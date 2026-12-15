@@ -22,6 +22,28 @@ pub struct Batch {
 }
 
 impl Batch {
+    pub fn preview(&self) -> (chrono::NaiveDate, Vec<crate::draft::Edit>) {
+        let at = self.review.at;
+        let mut day = self.review.current[at].day();
+        let edits = self
+            .review
+            .current
+            .iter()
+            .enumerate()
+            .filter_map(|(i, event)| {
+                let event = if i == at {
+                    let active = self.editor.as_ref().map_or(event, |editor| &editor.event);
+                    day = active.day();
+                    active
+                } else {
+                    event
+                };
+                (!event.same(self.review.original(i))).then(|| (event.key, Some(event.clone())))
+            })
+            .collect();
+        (day, edits)
+    }
+
     pub fn footer(&self) -> Line<'static> {
         if let Some(editor) = &self.editor {
             return editor.footer().into();
