@@ -2120,6 +2120,40 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_library_and_back_keeps_calendar_draft_and_undo_intact() {
+        let mut v = library_week();
+        let original = plans(&v);
+        type_keys(&mut v, "\nvlle");
+        let w = v.writing.take().unwrap();
+        let calendar = w.text.replace("name: ", "name: Scheduled ");
+        v.written(w, Ok(Some(calendar.clone())));
+        assert!(draw(&v).contains("Enter apply to draft"));
+        type_keys(&mut v, "\n");
+        let drafted = plans(&v);
+        assert_eq!(v.draft.changes.len(), 3);
+
+        type_keys(&mut v, "bvje");
+        let w = v.writing.take().unwrap();
+        assert!(!w.text.contains("date:") && !w.text.contains("Scheduled"));
+        let templates = w.text.replace("name: ", "name: Template ");
+        v.written(w, Ok(Some(templates)));
+        let review = draw(&v);
+        assert!(review.contains("2 changed") && review.contains("Enter save changes"));
+        type_keys(&mut v, "\x1b\x1b\x1b");
+        assert!(matches!(v.mode, Mode::Normal));
+        assert_eq!(plans(&v), drafted);
+        assert!(v.job.is_none());
+
+        type_keys(&mut v, "vhhe");
+        let w = v.writing.take().unwrap();
+        assert_eq!(w.text, calendar);
+        v.written(w, Ok(None));
+        type_keys(&mut v, "\x1bu");
+        assert!(v.draft.changes.is_empty());
+        assert_eq!(plans(&v), original);
+    }
+
+    #[test]
     fn calendar_review_scrolls_and_accepts_sparse_edits_as_one_change() {
         let mut v = big_week();
         type_keys(&mut v, "\nVll ll e");
