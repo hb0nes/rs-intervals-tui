@@ -17,6 +17,7 @@ use ratatui::{
 
 pub struct Batch {
     review: Review,
+    back: Option<Mode>,
     links: Vec<Option<Linked>>,
     pub editor: Option<Editor>,
 }
@@ -50,7 +51,8 @@ impl Batch {
                 } else {
                     event
                 };
-                (!event.same(self.review.original(i))).then(|| (event.key, Some(event.clone())))
+                (self.review.included(i) && !event.same(self.review.original(i)))
+                    .then(|| (event.key, Some(event.clone())))
             })
             .collect();
         (day, edits)
@@ -75,6 +77,56 @@ impl Batch {
 }
 
 impl View {
+    pub fn offer_calendar_updates(&mut self, records: &[crate::library::history::Record]) {
+        let Some(today) = self.report.today_index else {
+            return;
+        };
+        let mut originals = vec![];
+        let mut proposed = vec![];
+        for day in self.report.calendar.iter().skip(today + 1) {
+            for plan in day
+                .plans
+                .iter()
+                .filter(|p| !p.locked && p.mark != crate::draft::Mark::Deleted)
+            {
+                let Some(event) = self.planned(plan.key) else {
+                    continue;
+                };
+                let Some(id) = self.local.template(&event) else {
+                    continue;
+                };
+                let Some((_, Some(after))) = records.iter().find(|(old, _)| {
+                    old.event.key == crate::workout::PlanKey::Sent(id)
+                        && old.event.name == event.name
+                        && old.event.description.trim_end() == event.description.trim_end()
+                }) else {
+                    continue;
+                };
+                let mut next = if event.description == after.description {
+                    event.clone()
+                } else {
+                    event.with_text(after.description.clone(), &self.base.zones)
+                };
+                next.name = after.name.clone();
+                if !next.same(&event) {
+                    originals.push(event);
+                    proposed.push(next);
+                }
+            }
+        }
+        if originals.is_empty() {
+            return;
+        }
+        let back = std::mem::take(&mut self.mode);
+        self.start_batch(originals, 0, false);
+        if let Mode::Batch(batch) = &mut self.mode {
+            batch.back = Some(back);
+            batch.review.selected = Some(vec![false; proposed.len()]);
+            batch.review.current = proposed;
+            batch.drop_stale_links();
+        }
+    }
+
     pub fn start_batch(&mut self, events: Vec<PlanEvent>, locked: usize, text: bool) {
         let links = events
             .iter()
@@ -86,6 +138,7 @@ impl View {
         }
         self.mode = Mode::Batch(Box::new(Batch {
             review,
+            back: None,
             links,
             editor: None,
         }));
@@ -131,21 +184,21 @@ impl View {
             }
             return;
         }
-        if b.review.command_key(key, &self.base.zones) {
+        if b.back.is_none() && b.review.command_key(key, &self.base.zones) {
             if b.review.command.is_none() {
                 b.drop_stale_links();
             }
             return;
         }
         if BACK.matches(key) || CLOSE.matches(key) || STOP.matches(key) {
-            self.mode = Mode::Normal;
-        } else if LIB_EDIT.matches(key) || LIB_BULK.matches(key) {
+            self.mode = b.back.take().unwrap_or_default();
+        } else if b.back.is_none() && (LIB_EDIT.matches(key) || LIB_BULK.matches(key)) {
             self.writing = Some(b.review.writing());
         } else if b.review.navigate(key) {
             if RESET_ROW.matches(key) && b.review.current[at].same(b.review.original(at)) {
                 b.links[at] = self.local.linked(b.review.original(at)).cloned();
             }
-        } else if BATCH_STEPS.matches(key) {
+        } else if b.back.is_none() && BATCH_STEPS.matches(key) {
             let event = &b.review.current[at];
             let mut editor = Editor::new(
                 event.clone(),
@@ -169,6 +222,9 @@ impl View {
             let n = b.review.current.len();
             let mut edits = vec![];
             for (i, (event, link)) in b.review.current.iter().zip(b.links).enumerate() {
+                if !b.review.included(i) {
+                    continue;
+                }
                 self.local.remember(event, link);
                 if !event.same(b.review.original(i)) {
                     edits.push((event.key, Some(event.clone())));

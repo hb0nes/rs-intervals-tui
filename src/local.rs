@@ -14,6 +14,8 @@ pub struct Local {
     pub dirty: bool,
     #[serde(default)]
     pub library: Vec<crate::library::history::Entry>,
+    #[serde(default)]
+    templates: BTreeMap<uuid::Uuid, i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,7 +68,22 @@ impl Local {
         }
     }
 
+    pub fn template(&self, event: &PlanEvent) -> Option<i64> {
+        let PlanKey::New(id) = identity(event) else {
+            return None;
+        };
+        self.templates.get(&id).copied()
+    }
+    pub fn link_template(&mut self, key: PlanKey, template: i64) {
+        if let PlanKey::New(id) = key {
+            self.templates.insert(id, template);
+            self.dirty = true;
+        }
+    }
     pub fn copy_link(&mut self, source: &PlanEvent, key: PlanKey) {
+        if let Some(template) = self.template(source) {
+            self.link_template(key, template);
+        }
         if let Some(set) = self.linked(source).cloned() {
             self.links.push(Link {
                 key,

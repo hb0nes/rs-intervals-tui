@@ -330,11 +330,34 @@ impl View {
             if enter && n == 0 {
                 return;
             }
+            let template = if picker.source == 0 {
+                found
+                    .get(picker.at)
+                    .and_then(Option::as_ref)
+                    .and_then(|(_, source)| {
+                        let PlanKey::Sent(id) = source.key else {
+                            return None;
+                        };
+                        self.folders()
+                            .iter()
+                            .any(|f| {
+                                f.workouts
+                                    .iter()
+                                    .any(|e| e.key == source.key && e.same_workout(source))
+                            })
+                            .then_some(id)
+                    })
+            } else {
+                None
+            };
             self.mode = Mode::Normal;
             self.redraft();
             self.return_to(from);
             match event {
                 Some(event) if enter => {
+                    if let Some(id) = template {
+                        self.local.link_template(event.key, id);
+                    }
                     self.collection.remember(&event);
                     self.keep(event)
                 }

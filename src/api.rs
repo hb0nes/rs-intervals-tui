@@ -598,7 +598,9 @@ pub(crate) mod tests {
     type Log = Arc<Mutex<Vec<(String, Value)>>>;
 
     /// A server that answers with `reply(request line, body)` and keeps what it was asked.
-    fn stub(reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> (Api, Log) {
+    pub(crate) fn stub(
+        reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static,
+    ) -> (Api, Log) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let log = Log::default();

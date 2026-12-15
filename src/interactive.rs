@@ -1190,12 +1190,20 @@ pub fn run(report: Report, api: Api, color: bool) -> io::Result<()> {
                     Message::Progress(done) => view.progress(done),
                     Message::Library(result) => view.shelve(result),
                     Message::Managed(result, confirmed) => {
+                        let ok = result.is_ok();
+                        view.managed(result);
+                        if ok {
+                            view.offer_calendar_updates(&confirmed);
+                        }
                         view.remember_library(confirmed);
-                        view.managed(result)
                     }
                     Message::Saved(result, confirmed) => {
+                        let ok = result.is_ok();
+                        view.saved(result);
+                        if ok {
+                            view.offer_calendar_updates(&confirmed);
+                        }
                         view.remember_library(confirmed);
-                        view.saved(result)
                     }
                     Message::Sent(sent) => {
                         if !view.sent(sent) {
@@ -2519,6 +2527,121 @@ mod tests {
         let mut view = View::new(report.drafted(&Default::default()), Settings::default());
         (view.focus, view.day) = (0, 42);
         view
+    }
+
+    #[test]
+    fn confirmed_library_change_offers_a_separate_calendar_draft() {
+        use serde_json::json;
+        let (api, log) = crate::api::tests::stub(|req, _| match req {
+            "GET folders" => (
+                200,
+                json!([{"id":7,"type":"FOLDER","name":"Runs","children":[{"id":41,"type":"Run","name":"Easy","description":"- 20m 70% Pace"}]}]),
+            ),
+            "PUT workouts/41" => (200, json!({})),
+            _ => (404, json!({})),
+        });
+        let mut v = big_week();
+        v.fetch = Refresh::Running;
+        v.shelve(Ok(api.library(&v.base.zones).unwrap()));
+        type_keys(&mut v, "\noEasy\nbcNew easy\n\n");
+        assert!(v.job.is_some());
+        let (tx, rx) = mpsc::channel();
+        let api = Arc::new(api);
+        start(&mut v, &api, &tx);
+        let Message::Managed(result, confirmed) =
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        else {
+            panic!()
+        };
+        assert!(result.is_ok());
+        v.managed(result);
+        v.offer_calendar_updates(&confirmed);
+        v.remember_library(confirmed);
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+        let review = screen(&t);
+        assert!(
+            review.contains("Linked workouts")
+                && review.contains("New easy")
+                && review.contains("Space toggle"),
+            "{review}"
+        );
+        type_keys(&mut v, "\x1b");
+        assert!(draw(&v).contains("Run library"));
+        assert!(!plans(&v).iter().any(|(_, name)| name == "New easy"));
+        start(&mut v, &api, &tx);
+        let Message::Library(folders) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        else {
+            panic!()
+        };
+        v.shelve(folders);
+        type_keys(&mut v, "u");
+        assert!(draw(&v).contains("Library history"));
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests
+                .iter()
+                .all(|(r, _)| r == "GET folders" || r == "PUT workouts/41")
+        );
+    }
+
+    #[test]
+    fn template_updates_are_opt_in_and_skip_independent_and_custom_plans() {
+        let mut v = library_week();
+        let source = v.library.as_ref().unwrap()[1].workouts[0].clone();
+        let mut next = source.with_text(source.description.replace("12m", "9m"), &v.base.zones);
+        next.name = "Short".into();
+        let records = [(
+            crate::library::manage::Item {
+                folder: 7,
+                name: "Singles".into(),
+                event: source.clone(),
+            },
+            Some(next),
+        )];
+        type_keys(&mut v, "\nvlloSub-T 1x6m\n");
+        let linked = v
+            .draft
+            .changes
+            .values()
+            .filter_map(|c| c.now.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(linked.len(), 3);
+        assert!(linked.iter().all(|e| v.local.template(e) == Some(11)));
+        let mut changed = linked[0].clone();
+        changed.name = "Personal".into();
+        let independent = crate::planner::copy(
+            &linked[1],
+            crate::workout::PlanKey::New(uuid::Uuid::new_v4()),
+        );
+        v.edit(vec![
+            (changed.key, Some(changed)),
+            (independent.key, Some(independent)),
+        ]);
+        let original = plans(&v);
+        v.offer_calendar_updates(&records);
+        assert!(draw(&v).contains("0/2 selected"), "{}", footer(&v));
+        type_keys(&mut v, "\n");
+        assert!(draw(&v).contains("0/2 selected"));
+        type_keys(&mut v, " \x1b");
+        assert_eq!(plans(&v), original);
+        v.offer_calendar_updates(&records);
+        type_keys(&mut v, "j \n");
+        assert_eq!(
+            plans(&v).iter().filter(|(_, name)| name == "Short").count(),
+            1
+        );
+        assert!(v.job.is_none());
+        type_keys(&mut v, "u");
+        assert_eq!(plans(&v), original);
+        let mut sent = linked[1].clone();
+        let crate::workout::PlanKey::New(uid) = sent.key else {
+            panic!()
+        };
+        sent.key = crate::workout::PlanKey::Sent(456);
+        sent.uid = Some(uid);
+        assert_eq!(v.local.template(&sent), Some(11));
     }
 
     #[test]

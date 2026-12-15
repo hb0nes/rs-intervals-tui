@@ -67,6 +67,7 @@ enum Target {
 pub struct Review {
     target: Target,
     pub command: Option<crate::palette::Palette>,
+    pub selected: Option<Vec<bool>>,
     pub current: Vec<PlanEvent>,
     pub at: usize,
     preview: Preview,
@@ -87,6 +88,7 @@ impl Review {
         Self {
             target,
             command: None,
+            selected: None,
             current,
             at: 0,
             preview: Preview::default(),
@@ -253,7 +255,15 @@ impl Review {
         }
     }
 
+    pub fn included(&self, i: usize) -> bool {
+        self.selected.as_ref().is_none_or(|rows| rows[i])
+    }
     pub fn footer(&self) -> String {
+        if self.selected.is_some() {
+            return format!(
+                "Library saved · {LIB_MARK} toggle · {LIB_ALL} all · {BACK} skip calendar"
+            );
+        }
         if self.command.is_some() {
             return "Set warmup / cooldown time or adjust reps by +N, -N or count".into();
         }
@@ -283,6 +293,13 @@ impl Review {
 
     fn headings(&self, width: u16) -> (String, String) {
         let n = self.current.len();
+        if let Some(selected) = &self.selected {
+            let count = selected.iter().filter(|on| **on).count();
+            return (
+                format!("Linked workouts · {count}/{n} selected"),
+                format!("{ROW_DOWN}/{ROW_UP} inspect · {OPEN} add selected to draft · {BACK} skip"),
+            );
+        }
         let changed = self.changed();
         if let Some((_, line)) = &self.retry {
             return (
@@ -355,6 +372,13 @@ impl Review {
             };
             let old = self.original(i);
             let symbol = match self.target {
+                _ if self.selected.is_some() => {
+                    if self.included(i) {
+                        "✓"
+                    } else {
+                        "○"
+                    }
+                }
                 Target::Copies(_) => "+",
                 _ if !old.same(e) => "~",
                 _ => " ",
@@ -459,6 +483,20 @@ impl Review {
     pub fn navigate(&mut self, key: KeyEvent) -> bool {
         if self.preview.scroll(key) || self.retry.is_some() {
             return true;
+        }
+        if let Some(selected) = &mut self.selected {
+            if LIB_MARK.matches(key) {
+                selected[self.at] = !selected[self.at];
+                return true;
+            }
+            if LIB_ALL.matches(key) {
+                let all = selected.iter().all(|on| *on);
+                selected.fill(!all);
+                return true;
+            }
+            if RESET_ROW.matches(key) || (OPEN.matches(key) && !selected.iter().any(|on| *on)) {
+                return true;
+            }
         }
         if RESET_ROW.matches(key) {
             self.replace_row(self.original(self.at).clone());
