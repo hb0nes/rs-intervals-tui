@@ -58,6 +58,7 @@ pub struct View {
     pub day: usize,
     /// Which of the day's `pairs` the cursor is on.
     pub pair: usize,
+    panels: [Rect; PANEL_NAMES.len()],
     dashboard_top: u16,
     height: u16,
     pub reveal: Option<Reveal>,
@@ -115,6 +116,7 @@ impl View {
             quit_until: None,
             day: report.today_index.unwrap_or(0),
             pair: 0,
+            panels: [Rect::default(); PANEL_NAMES.len()],
             dashboard_top: 0,
             height: 0,
             reveal: None,
@@ -251,25 +253,35 @@ impl View {
             self.press_detail(key);
             return true;
         }
-        let code = letter(key.code);
+        let code = match key.code {
+            KeyCode::Char(c @ (keys::H | keys::J | keys::K | keys::L))
+                if key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                KeyCode::Char(c.to_ascii_uppercase())
+            }
+            code => letter(code),
+        };
         if self.zoom.is_none() && self.press_plan(code) {
             return true;
         }
         self.selection = None;
         match code {
-            keys::NEXT | keys::PREV => {
-                let forward = code == keys::NEXT && !key.modifiers.contains(KeyModifiers::SHIFT);
-                let first = if self.zoom.is_some() { DAYS + 1 } else { 0 };
-                let count = PANEL_NAMES.len() - first;
-                self.focus =
-                    first + (self.focus - first + if forward { 1 } else { count - 1 }) % count;
-                if let Some(zoom) = &mut self.zoom {
-                    zoom.top = 0;
-                }
-                self.reveal = Some(Reveal::Panel);
+            keys::NEXT
+            | keys::PREV
+            | keys::PANEL_LEFT
+            | keys::PANEL_DOWN
+            | keys::PANEL_UP
+            | keys::PANEL_RIGHT => {
+                let direction = if code == keys::NEXT && key.modifiers.contains(KeyModifiers::SHIFT)
+                {
+                    keys::PREV
+                } else {
+                    code
+                };
+                self.switch_panel(direction);
             }
             KeyCode::Char(
-                c @ (keys::H | keys::J | keys::K | keys::L | keys::SHIFT_H | keys::SHIFT_L),
+                c @ (keys::H | keys::J | keys::K | keys::L | keys::WEEK_BACK | keys::WEEK_AHEAD),
             ) => self.navigate(c),
             keys::OPEN if self.focus == 0 && self.zoom.is_none() => {
                 self.focus = DAYS;
@@ -544,15 +556,45 @@ impl View {
         (self.day, self.pair) = (day, 0);
     }
 
-    /// hjkl move through what the focused panel lays out: weeks down the overview, workouts in
-    /// the Days panel, weeks across the bar charts and days across the line charts. H/L change
-    /// week wherever h/l move by day.
+    fn switch_panel(&mut self, direction: KeyCode) {
+        let charts = DAYS + 1;
+        let end = self.panels.len();
+        let split = self.panels[0].x != self.panels[charts].x;
+        let forward = matches!(direction, keys::NEXT | keys::PANEL_DOWN | keys::PANEL_RIGHT);
+        let cycle = |first: usize, last: usize| {
+            let count = last - first;
+            first + (self.focus - first + if forward { 1 } else { count - 1 }) % count
+        };
+        self.focus = if let Some(zoom) = &mut self.zoom {
+            zoom.top = 0;
+            cycle(charts, end)
+        } else if !split || matches!(direction, keys::NEXT | keys::PREV) {
+            cycle(0, end)
+        } else if matches!(direction, keys::PANEL_LEFT | keys::PANEL_RIGHT) {
+            // Align with the closest panel top even when Days changes height.
+            let opposite = if self.focus < charts {
+                charts..end
+            } else {
+                0..charts
+            };
+            let y = self.panels[self.focus].y;
+            opposite
+                .min_by_key(|&i| self.panels[i].y.abs_diff(y))
+                .unwrap()
+        } else if self.focus < charts {
+            cycle(0, charts)
+        } else {
+            cycle(charts, end)
+        };
+        self.reveal = Some(Reveal::Panel);
+    }
+
     fn navigate(&mut self, c: char) {
         let weekly_chart = matches!(self.focus, 2 | 3);
         if self.zoom.is_some() {
             match c {
                 keys::H | keys::L => self.step(c == keys::L, weekly_chart),
-                keys::SHIFT_H | keys::SHIFT_L => self.step(c == keys::SHIFT_L, true),
+                keys::WEEK_BACK | keys::WEEK_AHEAD => self.step(c == keys::WEEK_AHEAD, true),
                 _ => {}
             }
             return;
@@ -562,13 +604,13 @@ impl View {
         let wrap =
             |i: usize, forward: bool, len: usize| (i + if forward { 1 } else { len - 1 }) % len;
         match (self.focus, c) {
-            (0, keys::J | keys::K) => {
-                self.select_week(wrap(week, c == keys::J, weeks));
+            (0, keys::J | keys::K | keys::WEEK_BACK | keys::WEEK_AHEAD) => {
+                self.select_week(wrap(week, matches!(c, keys::J | keys::WEEK_AHEAD), weeks));
                 self.reveal = Some(Reveal::Week);
             }
-            (DAYS, keys::SHIFT_H | keys::SHIFT_L) => {
+            (DAYS, keys::WEEK_BACK | keys::WEEK_AHEAD) => {
                 let days = self.report.days.len();
-                self.go((self.day + if c == keys::SHIFT_L { 7 } else { days - 7 }) % days);
+                self.go((self.day + if c == keys::WEEK_AHEAD { 7 } else { days - 7 }) % days);
                 self.reveal = Some(Reveal::Panel);
             }
             (DAYS, _) => {
@@ -586,15 +628,15 @@ impl View {
                 }
                 self.reveal = Some(Reveal::Panel);
             }
-            (2 | 3, keys::H | keys::L | keys::SHIFT_H | keys::SHIFT_L) => {
-                let forward = c.eq_ignore_ascii_case(&keys::L);
+            (2 | 3, keys::H | keys::L | keys::WEEK_BACK | keys::WEEK_AHEAD) => {
+                let forward = matches!(c, keys::L | keys::WEEK_AHEAD);
                 self.select_week(wrap(week, forward, weeks));
             }
             (_, keys::H | keys::L) if !weekly_chart && self.focus > DAYS => {
                 self.go(wrap(self.day, c == keys::L, self.report.days.len()));
             }
-            (_, keys::SHIFT_H | keys::SHIFT_L) if self.focus > DAYS => {
-                self.select_week(wrap(week, c == keys::SHIFT_L, weeks));
+            (_, keys::WEEK_BACK | keys::WEEK_AHEAD) if self.focus > DAYS => {
+                self.select_week(wrap(week, c == keys::WEEK_AHEAD, weeks));
             }
             _ => {}
         }
@@ -760,6 +802,13 @@ impl View {
                     line.spans.push(extra);
                 }
             }
+            if self.on_dashboard() {
+                let hint = format!("  {PANEL_LEFT}{PANEL_DOWN}{PANEL_UP}{PANEL_RIGHT} panels");
+                if line.width() + hint.len() <= usize::from(width) {
+                    line.spans
+                        .push(Span::styled(hint, Style::new().fg(ACCENT).bold()));
+                }
+            }
             lines.push(line);
         }
         lines
@@ -790,7 +839,7 @@ impl View {
             (
                 "ZOOM",
                 ui::PLAN,
-                format!("{LEFT}/{RIGHT} pan · {EARLIER}/{LATER} weeks · {CLOSE} back"),
+                format!("{LEFT}/{RIGHT} pan · {PREVIOUS_WEEK}/{NEXT_WEEK} weeks · {CLOSE} back"),
             )
         } else {
             (
@@ -928,6 +977,7 @@ impl View {
             };
             let (mut source, panels) =
                 ui::dashboard(&self.report, width, Some(pick), &self.settings);
+            self.panels = panels;
             self.columns = crate::days::columns(panels[DAYS].width);
             let panel = panels[self.focus];
             for x in panel.x..panel.right() {
@@ -1382,7 +1432,7 @@ mod tests {
                 "cards: {cards}"
             );
         }
-        for (keys, day) in [("lL", 36), ("H", 29), ("HHHHH", 57), ("L", 1)] {
+        for (keys, day) in [("l]", 36), ("[", 29), ("[[[[[", 57), ("]", 1)] {
             for c in keys.chars() {
                 view.press(char_key(c));
             }
@@ -1516,6 +1566,75 @@ mod tests {
     }
 
     #[test]
+    fn write_sends_once_after_checks_without_another_key() {
+        use serde_json::json;
+        let (api, requests) = crate::api::tests::stub(|request, body| {
+            if request.starts_with("GET ") {
+                return (200, json!([]));
+            }
+            let mut created = body.clone();
+            created[0]["id"] = json!(9);
+            (200, created)
+        });
+        let mut v = drafting();
+        type_keys(&mut v, "yp:w\n");
+        let Some(Job::Check(id, draft)) = v.job.take() else {
+            panic!()
+        };
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+        assert!(screen(&t).contains("Checking what changed"));
+        let conflicts = api.conflicts(&draft, &v.base.zones).unwrap();
+        v.checked_for(id, Ok(conflicts));
+        t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+        let sending = screen(&t);
+        assert!(
+            sending.contains("Sending 1 of 1") && !sending.contains("Send to Intervals.icu"),
+            "{sending}"
+        );
+        let Some(Job::Send(changes)) = v.job.take() else {
+            panic!()
+        };
+        v.checked_for(id, Ok(Conflicts::new()));
+        v.press(key(KeyCode::Enter));
+        assert!(v.job.is_none());
+        let outcome = api.send_checked(&changes, &v.base.zones, |_| {});
+        assert_eq!(outcome.error, None);
+        assert!(v.sent(Sent {
+            outcome,
+            journal: None
+        }));
+        assert!(footer(&v).contains("Sent 1 change"));
+        assert!(v.draft.changes.is_empty());
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(r, _)| r.starts_with("POST "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn manual_review_keeps_the_draft_until_enter() {
+        for command in ["W", ":review\n"] {
+            let mut v = drafting();
+            type_keys(&mut v, "jd");
+            type_keys(&mut v, command);
+            let Some(Job::Check(id, _)) = v.job.take() else {
+                panic!()
+            };
+            v.checked_for(id, Ok(Conflicts::new()));
+            assert!(v.job.is_none());
+            assert!(draw(&v).contains("Enter send"));
+            v.press(key(KeyCode::Enter));
+            assert!(matches!(v.job, Some(Job::Send(_))));
+        }
+    }
+
+    #[test]
     fn sending_waits_for_the_check_and_for_every_conflict() {
         let mut view = drafting();
         for c in "jd:w".chars() {
@@ -1569,7 +1688,7 @@ mod tests {
             assert!(view.press(char_key(c)));
         }
         view.checked(Ok(Conflicts::new()));
-        view.press(key(KeyCode::Enter));
+        assert!(matches!(view.job.take(), Some(Job::Send(_))));
         assert!(
             view.sent(sent(&view, Some("no luck"), 1)),
             "stays when something is left"
@@ -1592,7 +1711,7 @@ mod tests {
             "Enter checks again"
         );
         view.checked(Ok(Conflicts::new()));
-        view.press(key(KeyCode::Enter));
+        assert!(matches!(view.job.take(), Some(Job::Send(_))));
         assert!(!view.sent(sent(&view, None, 1)), "sent, so it quits");
     }
 
@@ -2496,13 +2615,13 @@ mod tests {
         // Friday to Saturday, with a finished workout among them.
         type_keys(&mut view, "vl");
         assert_eq!(view.span(), (32, 33));
-        type_keys(&mut view, "Hh");
+        type_keys(&mut view, "[h");
         assert_eq!(
             view.span(),
             (25, 32),
             "runs across the week boundary, either way"
         );
-        type_keys(&mut view, "Llmj");
+        type_keys(&mut view, "]lmj");
         assert!(
             footer(&view).contains("Moving 2 workouts"),
             "{}",
@@ -3121,6 +3240,52 @@ mod tests {
     }
 
     #[test]
+    fn shifted_movement_follows_the_rendered_columns_and_wraps() {
+        let mut v = View::new(report(), Settings::default());
+        let today = v.day;
+        let render = |v: &mut View, width| {
+            let mut t = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            t.draw(|f| v.draw(f, &HashMap::new(), true)).unwrap();
+            screen(&t)
+        };
+        render(&mut v, 150);
+        for (c, focus) in [
+            ('J', DAYS),
+            ('K', 0),
+            ('L', 2),
+            ('K', 5),
+            ('J', 2),
+            ('H', 0),
+        ] {
+            v.press(char_key(c));
+            let screen = render(&mut v, 150);
+            assert_eq!(v.focus, focus, "{c}: {screen}");
+            if focus == 0 || focus == 2 {
+                assert!(screen.starts_with(" INTERVALS.ICU"), "{screen}");
+            } else {
+                assert!(
+                    screen.lines().last().unwrap().contains(PANEL_NAMES[focus]),
+                    "{screen}"
+                );
+            }
+            assert_eq!(v.day, today);
+        }
+        v.press(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SHIFT));
+        assert_eq!(v.focus, DAYS);
+        v.press(key(KeyCode::Tab));
+        assert_eq!(v.focus, 2);
+        v.press(key(KeyCode::BackTab));
+        assert_eq!(v.focus, DAYS);
+        render(&mut v, 80);
+        type_keys(&mut v, "J");
+        assert_eq!(v.focus, 2);
+        type_keys(&mut v, "HKH");
+        assert_eq!(v.focus, 5);
+        type_keys(&mut v, "L");
+        assert_eq!((v.focus, v.day), (0, today));
+    }
+
+    #[test]
     fn keys_move_spatially_and_wrap() {
         let report = report();
         let mut view = View::new(report.clone(), Settings::default());
@@ -3179,14 +3344,18 @@ mod tests {
         view.press(key(KeyCode::Tab));
         press(&mut view, "l");
         assert_eq!((view.focus, view.day), (4, 22), "line charts step days");
-        press(&mut view, "L");
+        press(&mut view, "]");
         assert_eq!(view.day, today);
 
         view.press(key(KeyCode::Enter));
         let day = view.day;
         press(&mut view, "l");
         assert_eq!(view.day, day + 1);
-        press(&mut view, "LLLLLLLLLL");
+        press(&mut view, "J");
+        assert_eq!(view.focus, 5);
+        press(&mut view, "K");
+        assert_eq!(view.focus, 4);
+        press(&mut view, "]]]]]]]]]]");
         assert_eq!((view.day / 7, view.zoom.as_ref().unwrap().start), (8, 4));
         view.press(key(KeyCode::Tab));
         view.press(key(KeyCode::Tab));
@@ -3516,16 +3685,16 @@ mod tests {
         );
     }
     #[test]
-    fn previous_review_cannot_authorize_new_deletions() {
+    fn cancelled_write_cannot_authorize_new_deletions() {
         let mut v = drafting();
-        type_keys(&mut v, "jdW");
+        type_keys(&mut v, "jd:w\n");
         let first = v.job.take();
         let Some(Job::Check(id, _)) = first else {
             panic!()
         };
         v.press(key(KeyCode::Esc));
         v.go(33);
-        type_keys(&mut v, "dW");
+        type_keys(&mut v, "d:w\n");
         assert!(matches!(v.job.take(), Some(Job::Check(..))));
         v.checked_for(id, Ok(Conflicts::new()));
         v.press(key(KeyCode::Enter));

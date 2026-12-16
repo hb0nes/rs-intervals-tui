@@ -43,6 +43,7 @@ pub enum Action {
     Move,
     Delete,
     Save,
+    Review,
     Send,
     SendQuit,
     Revert,
@@ -76,7 +77,7 @@ const fn op(name: &'static str, keys: &'static str, needs: Needs, action: Action
     }
 }
 
-const OPERATIONS: [Operation; 25] = [
+const OPERATIONS: [Operation; 26] = [
     op("new workout", "o", Needs::Plan, Action::New),
     op("blank workout", "O", Needs::Plan, Action::Blank),
     op("manage workout library", "b", Needs::Plan, Action::Manage),
@@ -117,12 +118,8 @@ const OPERATIONS: [Operation; 25] = [
     op("move", "m", Needs::Plan, Action::Move),
     op("delete", "d", Needs::Plan, Action::Delete),
     op("save to library", "S", Needs::Workout, Action::Save),
-    op(
-        "send to Intervals.icu",
-        ":w  W",
-        Needs::Nothing,
-        Action::Send,
-    ),
+    op("send to Intervals.icu", ":w", Needs::Nothing, Action::Send),
+    op("review draft", "W :review", Needs::Nothing, Action::Review),
     op("send and quit", ":wq :x", Needs::Nothing, Action::SendQuit),
     op(
         "revert an earlier send",

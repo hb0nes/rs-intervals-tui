@@ -16,7 +16,7 @@ progressing one, and cleaning up stray workouts.
 | Question | Decision | Reason |
 |---|---|---|
 | How do you edit? | Keys on the calendar, a `:` palette for operations with settings, `$EDITOR` for one or more workouts as text | Small edits stay one key; week-sized ones show their effect before you commit |
-| When does Intervals.icu change? | Only on `:w`, after a review sheet | Edits are a draft until then |
+| When does Intervals.icu change? | On `:w` or `Enter` in `W` review | Edits are a draft until then |
 | Does paste replace? | Never. `p` always adds next to what is there | Vim does not override either; `d` and `u` make cleaning up cheap |
 | Does moving onto a busy day swap? | No, both workouts stay on that day | Same rule as paste |
 | How do you delete? | `d`, one key, on the workout under the cursor or the selection | `u` undoes, `Ctrl-R` redoes |
@@ -139,8 +139,9 @@ one workout.
 | Key | Days panel | Overview |
 |---|---|---|
 | `h j k l` | move; `j`/`k` visit every workout of a day before leaving it | `j`/`k` weeks |
-| `H` / `L` | previous / next week, same weekday | |
-| `v` | select days from here, across weeks with `H`/`L` | |
+| `H J K L` | switch panels by direction, wrapping at edges | same |
+| `[` / `]` | previous / next week, same weekday | previous / next week |
+| `v` | select days from here, across weeks with `[`/`]` | |
 | `V` | mark this day, move and use `Space` to toggle others | select weeks, extend with `j`/`k` |
 | `y` | yank the workout or selection | yank the week or selection |
 | `d` | delete it, into the register | same |
@@ -156,7 +157,7 @@ one workout.
 | `.` | repeat the last delete, paste, scale or progress here | same |
 | `u` / `Ctrl-R` | undo / redo | same |
 | `:` | palette and commands | same |
-| `W` | same as `:w` | same |
+| `W` | review the draft before sending | same |
 | `Esc` | drop the selection | same |
 
 - Yanking reads, so finished workouts can be yanked; the copy is a fresh, unlocked plan. Runs
@@ -173,7 +174,8 @@ An exact command wins over a fuzzy match on an operation's name.
 
 | Command | Does |
 |---|---|
-| `:w` | review, then `Enter` sends |
+| `:w` | send automatically after checks pass |
+| `:review` | review the draft, then `Enter` sends |
 | `:wq`, `:x` | the same, then quit once sent |
 | `:q` | quit; prompts when there are unsent changes |
 | `:q!` | quit and discard |
@@ -196,7 +198,7 @@ workout stays visible at its place until sent, and the cursor can rest on it.
   `DRAFT 7 changes · load 328 → 236 · Form Sun -10 → -4 · :w send · u undo`.
 - **No draft:** the dashboard looks exactly as it does now.
 
-### Review sheet
+### Review sheet (`W` or `:review`)
 
 ```
 ╭ Send to Intervals.icu · 3 changes ───────────────────╮
@@ -368,10 +370,10 @@ alone, and applying Intervals.icu plans.
 | 7 | Library | done |
 
 **0. Every workout visible and reachable.** Remove the dedup. The cursor becomes a day and a workout in
-it, in rows, cards and the day view. `H`/`L` change week in the Days panel. `×2` and `1/2` markers. Fix
+it, in rows, cards and the day view. `[`/`]` change week in the Days panel. `×2` and `1/2` markers. Fix
 the standing `chunks_exact` lint so clippy can run with `-D warnings`.
 *Done when:* 11-27 shows both "Easy 50m" in rows and in cards, the cursor lands on each, that week's plan
-counts both, and `L` on a Tuesday lands on the next Tuesday.
+counts both, and `]` on a Tuesday lands on the next Tuesday.
 
 **1. Draft and delete.** `PlanEvent` in the report, one derivation for plain and drafted, `draft.rs`, `d`,
 `u`, `Ctrl-R`, markers, the draft line, Form by difference, and the quit prompt with discard and stay.

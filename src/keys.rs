@@ -65,6 +65,8 @@ pub const H: char = 'h';
 pub const J: char = 'j';
 pub const K: char = 'k';
 pub const L: char = 'l';
+pub const WEEK_BACK: char = '[';
+pub const WEEK_AHEAD: char = ']';
 pub const SHIFT_H: char = 'H';
 pub const SHIFT_L: char = 'L';
 
@@ -92,7 +94,9 @@ macro_rules! shortcuts {
 
 shortcuts! {
     Navigation [LEFT = Char(H), ROW_DOWN = Char(J), ROW_UP = Char(K), RIGHT = Char(L)] "move (or arrow keys)" "";
-    Navigation [EARLIER = Char(SHIFT_H), LATER = Char(SHIFT_L)] "change week" "";
+    Navigation [PANEL_LEFT = Char(SHIFT_H), PANEL_DOWN = Char('J'), PANEL_UP = Char('K'), PANEL_RIGHT = Char(SHIFT_L)] "switch panels (Shift + hjkl)" "";
+    Navigation [PREVIOUS_WEEK = Char(WEEK_BACK), NEXT_WEEK = Char(WEEK_AHEAD)] "change week" "";
+    Move [EARLIER = Char(SHIFT_H), LATER = Char(SHIFT_L)] "carry a week earlier / later" "";
     Navigation [NEXT = Tab, PREV = BackTab] "switch panels" "";
     Navigation [STOP = Char('c')] "cancel or quit" "" Ctrl;
     Navigation [PAGE_DOWN = Char('d'), PAGE_UP = Char('u')] "scroll half a page" "" Ctrl;
@@ -142,7 +146,7 @@ shortcuts! {
     Review [DETAILS = Char(' ')] "expand change" "details";
     Review [FOLD = Char('z')] "fold week" "week";
     Review [OURS = Char('o'), THEIRS = Char('t')] "keep yours / take theirs" "";
-    Quit [WRITE = Char('w')] "review and send" "send";
+    Quit [WRITE = Char('w')] "send and quit" "send";
     Quit [SAVE = Char('s')] "save locally and quit" "save locally";
     Quit [DISCARD = Char('d')] "discard unsent changes" "discard";
     Quit [STAY = Esc] "stay" "stay";

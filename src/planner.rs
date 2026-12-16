@@ -109,6 +109,13 @@ pub enum Repeat {
 
 pub const PAST: &str = "Past the loaded weeks · start with a higher week count";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Write {
+    Review,
+    Send,
+    SendQuit,
+}
+
 pub struct Review {
     folds: sheet::Folds,
     pub id: Uuid,
@@ -117,8 +124,21 @@ pub struct Review {
     conflicts: Conflicts,
     /// Changes sent so far, and of how many, once under way.
     sending: Option<(usize, usize)>,
-    /// Quit when everything is sent.
-    leave: bool,
+    write: Write,
+}
+
+impl Review {
+    fn inline(&self) -> bool {
+        self.write != Write::Review
+            && (matches!(self.check, Check::Waiting) || self.sending.is_some())
+    }
+
+    fn progress_text(&self) -> String {
+        match self.sending {
+            Some((done, total)) => format!("Sending {} of {total}…", (done + 1).min(total)),
+            None => format!("Checking what changed on Intervals.icu… · {BACK} back"),
+        }
+    }
 }
 
 enum Check {
@@ -238,7 +258,7 @@ impl View {
 
             _ if self.focus > DAYS => return false,
             KeyCode::Char(
-                keys::H | keys::J | keys::K | keys::L | keys::SHIFT_H | keys::SHIFT_L,
+                keys::H | keys::J | keys::K | keys::L | keys::WEEK_BACK | keys::WEEK_AHEAD,
             ) if self.selection.is_some() => self.extend(c),
             keys::SELECT | keys::WEEKS => {
                 let weeks = self.focus != DAYS;
@@ -333,7 +353,8 @@ impl View {
                         self.go(day);
                         self.show();
                     }
-                    self.notice = Some(format!("Draft recovered · {} review", Action::Send.key()));
+                    self.notice =
+                        Some(format!("Draft recovered · {} review", Action::Review.key()));
                 }
                 _ => {}
             },
@@ -341,7 +362,7 @@ impl View {
                 keys::SAVE if !control => return false,
                 keys::DISCARD if !control => return false,
                 _ if stop => self.mode = Mode::Normal,
-                keys::WRITE if !control => self.review(true),
+                keys::WRITE if !control => self.review(Write::SendQuit),
                 keys::STAY => self.mode = Mode::Normal,
                 _ => {}
             },
@@ -644,14 +665,14 @@ impl View {
 
     /// Days a movement key stands for in the panel the cursor is in.
     fn stride(&self, c: char, weeks: bool) -> i64 {
-        let sign = if matches!(c, keys::H | keys::K | keys::SHIFT_H) {
+        let sign = if matches!(c, keys::H | keys::K | keys::SHIFT_H | keys::WEEK_BACK) {
             -1
         } else {
             1
         };
         let days = match c {
             _ if weeks || self.focus != DAYS => 7,
-            keys::SHIFT_H | keys::SHIFT_L => 7,
+            keys::SHIFT_H | keys::SHIFT_L | keys::WEEK_BACK | keys::WEEK_AHEAD => 7,
             keys::J | keys::K if self.settings.cards => self.columns.clamp(1, 7) as i64,
             _ => 1,
         };
@@ -926,9 +947,10 @@ impl View {
             Action::Move => self.pick_up(),
             Action::Delete => self.delete(),
             Action::Save => self.save_template(),
-            Action::Send => self.review(false),
+            Action::Review => self.review(Write::Review),
+            Action::Send => self.review(Write::Send),
             Action::SendQuit if self.draft.changes.is_empty() => return false,
-            Action::SendQuit => self.review(true),
+            Action::SendQuit => self.review(Write::SendQuit),
             Action::Quit => return self.quit(),
             Action::QuitNow => return false,
             Action::Revert => match journal::path()
@@ -945,7 +967,7 @@ impl View {
     }
 
     /// Opens the review and checks in the background what changed on the website.
-    pub fn review(&mut self, leave: bool) {
+    fn review(&mut self, write: Write) {
         if self.draft.changes.is_empty() {
             self.notice = Some("Nothing to send".into());
             return;
@@ -958,7 +980,7 @@ impl View {
             check: Check::Waiting,
             conflicts: Conflicts::new(),
             sending: None,
-            leave,
+            write,
         });
         self.job = Some(Job::Check(id, self.draft.changes.clone()));
     }
@@ -968,6 +990,12 @@ impl View {
             return;
         };
         if review.sending.is_some() {
+            return;
+        }
+        if review.inline() {
+            if matches!(key.code, keys::BACK | keys::CLOSE) || stop {
+                self.mode = Mode::Normal;
+            }
             return;
         }
         let changes = &self.draft.changes;
@@ -1048,18 +1076,25 @@ impl View {
             }
             keys::SEND => match review.check {
                 Check::Done if review.conflicts.is_empty() => {
-                    review.sending = Some((0, changes.len()));
-                    self.job = Some(Job::Send(changes.clone()));
+                    self.send_draft();
                 }
                 Check::Failed(_) => {
-                    let leave = review.leave;
-                    self.review(leave);
+                    let write = review.write;
+                    self.review(write);
                 }
                 _ => {}
             },
             keys::BACK | keys::CLOSE => self.mode = Mode::Normal,
             _ if stop => self.mode = Mode::Normal,
             _ => {}
+        }
+    }
+
+    fn send_draft(&mut self) {
+        if let Mode::Review(review) = &mut self.mode {
+            let changes = &self.draft.changes;
+            review.sending = Some((0, changes.len()));
+            self.job = Some(Job::Send(changes.clone()));
         }
     }
 
@@ -1075,11 +1110,15 @@ impl View {
         };
         match result {
             Ok(conflicts) => {
-                if !conflicts.is_empty() {
-                    review.folds.closed.clear();
-                }
-                review.conflicts = conflicts;
                 review.check = Check::Done;
+                if conflicts.is_empty() {
+                    if review.write != Write::Review {
+                        self.send_draft();
+                    }
+                    return;
+                }
+                review.folds.closed.clear();
+                review.conflicts = conflicts;
                 let changes = &self.draft.changes;
                 let rows = sheet::review(
                     &self.base,
@@ -1105,7 +1144,7 @@ impl View {
     /// Takes in the result of a send; false when the program was to end with it.
     pub fn sent(&mut self, sent: Sent) -> bool {
         let total = self.draft.changes.len();
-        let leave = matches!(&self.mode, Mode::Review(review) if review.leave);
+        let leave = matches!(&self.mode, Mode::Review(review) if review.write == Write::SendQuit);
         self.mode = Mode::Normal;
         let done: Changes = sent.outcome.sent.into_iter().collect();
         if !done.is_empty() {
@@ -1310,6 +1349,17 @@ impl View {
         let changes = self.draft.changes.len();
         let bold = |text: String| Span::styled(text, Style::new().fg(ORANGE).bold());
         let mut lines = Vec::new();
+        if let Mode::Review(review) = &self.mode
+            && review.inline()
+        {
+            return (
+                vec![Line::from(vec![
+                    ui::badge("WRITE", ui::EASY),
+                    Span::raw(format!(" {}", review.progress_text())),
+                ])],
+                false,
+            );
+        }
         if matches!(self.mode, Mode::Recover) {
             return (
                 vec![Line::from(vec![
@@ -1344,7 +1394,11 @@ impl View {
             lines.push(impact);
         } else if changes > 0 && !matches!(self.mode, Mode::Quit) {
             let hint = if matches!(self.mode, Mode::Normal) {
-                format!(" · {} review · {UNDO} undo", Action::Send.key())
+                format!(
+                    " · {} send · {} review · {UNDO} undo",
+                    Action::Send.command(),
+                    Action::Review.key()
+                )
             } else {
                 String::new()
             };
@@ -1523,7 +1577,8 @@ impl View {
                 );
                 draw_input(buf, inner, input);
             }
-            Mode::Review(review) => self.draw_review(review, buf, area),
+            Mode::Review(review) if !review.inline() => self.draw_review(review, buf, area),
+            Mode::Review(_) => {}
             Mode::Command(palette) => palette.draw(buf, area),
             Mode::Propose(proposal) => self.draw_proposal(proposal, buf, area),
             Mode::Build(b) => b.draw(self, buf, area),
@@ -1578,10 +1633,7 @@ impl View {
             .is_some_and(|e| e.paired);
         let mut rows: Vec<Row> = list.into_iter().map(|r| r.1).collect();
         let keys = match (&review.check, review.sending) {
-            (_, Some((done, total))) => {
-                format!("Sending {} of {total}…", (done + 1).min(total))
-            }
-            (Check::Waiting, _) => format!("Checking what changed on Intervals.icu… · {BACK} back"),
+            (_, Some(_)) | (Check::Waiting, _) => review.progress_text(),
             (Check::Failed(err), _) => {
                 rows.push(Row::default());
                 rows.push(sheet::warning(err, HARD));
@@ -1602,7 +1654,7 @@ impl View {
             }
             _ => {
                 let hints = keys::hints(keys::Scope::Review);
-                let hints = if review.leave {
+                let hints = if review.write == Write::SendQuit {
                     hints.replacen("send", "send and quit", 1)
                 } else {
                     hints
